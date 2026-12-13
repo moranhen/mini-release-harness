@@ -1,0 +1,17 @@
+schema: spec-driven
+
+context: |
+  Project: mini-release-harness
+  Stack: Node.js 20+, TypeScript (strict ESM), tsx, zod, native fetch (zero heavy agent frameworks).
+  Scope: Minimal PR Review & Release Warroom Agent Harness (src/ strictly 450-650 lines) with automated 12-case eval suite.
+  Reading policy: Load only the relevant domain under openspec/specs/<domain>/spec.md on demand; do not read openspec/changes/archive/ unless auditing historical decisions.
+
+rules:
+  proposal:
+    - Include Why, In Scope, Out of Scope, and verification impact.
+  specs:
+    - Use RFC 2119 normative language (SHALL / MUST NOT) under `### Requirement:` headings.
+    - Every requirement must include at least one `#### Scenario:` block using `- **WHEN**`, `- **THEN**`, and `- **AND**`.
+    - Change deltas under openspec/changes/ must organize changes under `## ADDED Requirements`, `## MODIFIED Requirements`, or `## REMOVED Requirements`.
+  tasks:
+    - Keep tasks atomic, verifiable with exact commands (`npm run typecheck`, `npm test`, `npm run eval`), and check `[x]` only after verification passes.

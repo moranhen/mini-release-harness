@@ -1,0 +1,13 @@
+diff --git a/src/billing.ts b/src/billing.ts
+index 1122334..5566778 100644
+--- a/src/billing.ts
++++ b/src/billing.ts
+@@ -10,6 +10,6 @@ export interface User {
+ 
+ export function formatInvoiceHeader(user: User): string {
+-  const city = user.billing?.city?.toUpperCase() ?? "UNKNOWN";
+-  return `[${city}] ${user.email}`;
++  const city = user.billing.city.toUpperCase();
++  const tax = user.billing.taxId.trim();
++  return `[${city}] ${user.email} (TAX: ${tax})`;
+ }

@@ -1,0 +1,24 @@
+{
+  "name": "mini-release-harness",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Minimal TypeScript Agent Harness for local Git release warroom & PR review with automated evals",
+  "scripts": {
+    "test": "tsx --test tests/runtime.test.ts",
+    "typecheck": "tsc --noEmit",
+    "dev": "NODE_USE_ENV_PROXY=1 tsx src/cli.ts",
+    "eval": "NODE_USE_ENV_PROXY=1 tsx evals/run-eval.ts"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.8.0"
+  }
+}

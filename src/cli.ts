@@ -1,0 +1,93 @@
+/**
+ * CLI 交互入口与 HITL 门禁演示模块（src/cli.ts）
+ * - 架构位置：面向开发者的命令行入口，组装 Provider、SessionStore、4 个热层工具与交互式 PreToolHook。
+ * - 核心不变量 1：高危工具默认采用 fail-closed 策略（TTY 交互确认 [y/N]，非 TTY 未显式授权一律拒绝），绝不静默落盘。
+ * - 核心不变量 2：动态分支/时间/cwd 仅通过 runtimeMetadata 注入最新 user 消息，实时打印每轮 cached_tokens 命中率且绝不打印 API Key。
+ */
+import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { createInterface } from "node:readline/promises";
+import { agentLoop } from "./loop.js";
+import { makeUsage, MockReplayProvider, OpenAICompatibleProvider, parseOptionalTemp } from "./provider.js";
+import { SessionStore } from "./session.js";
+import { createDefaultTools, STATIC_SYSTEM_PROMPT } from "./tools.js";
+import type { LLMProvider, PreToolHook } from "./types.js";
+
+// 利用 Node 20.12+ 原生 loadEnvFile 加载本地 .env，零 dotenv 依赖且全程不打印敏感变量
+if (existsSync(".env")) process.loadEnvFile(".env");
+
+function currentBranch(cwd: string): string {
+  try { return execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); }
+  catch { return "unknown"; }
+}
+
+// 离线演示回放桩（--mock）：驱动真实本地工具（read_file + collect_release_context）并触发真实 HITL 拦截与缓存命中率展示
+function createDemoProvider(mode: "pr" | "warroom"): LLMProvider {
+  const skill = mode === "pr" ? "skills/pr-review.md" : "skills/release-warroom.md";
+  return new MockReplayProvider([
+    {
+      message: { role: "assistant", content: null, tool_calls: [
+        { id: "demo_1", name: "read_file", arguments: JSON.stringify({ path: skill, startLine: 1, endLine: 40 }) },
+        { id: "demo_2", name: "collect_release_context", arguments: JSON.stringify({ maxCommits: 10 }) },
+      ] },
+      usage: makeUsage({ promptTokens: 920, completionTokens: 48, cachedTokens: 0 }),
+    },
+    {
+      message: { role: "assistant", content: null, tool_calls: [{ id: "demo_3", name: "publish_release_draft", arguments: JSON.stringify({ version: "v0.1.0-rc1", title: "Release Draft", body: "Generated in demo mode." }) }] },
+      usage: makeUsage({ promptTokens: 1580, completionTokens: 42, cachedTokens: 1120 }),
+    },
+    (req) => ({
+      message: { role: "assistant", content: `## ${mode === "pr" ? "PR Review" : "Release Warroom"} Report\n- Skill: \`${skill}\`\n- Parallel context collected via \`collect_release_context\`\n- HITL Gate: ${[...req.messages].reverse().find((m) => m.role === "tool")?.content ?? ""}\n- 待确认: 线上压测与回滚演练记录需人工补齐` },
+      usage: makeUsage({ promptTokens: 1710, completionTokens: 76, cachedTokens: 1560 }),
+    }),
+  ]);
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  let mode: "pr" | "warroom" = "warroom", cwd = process.cwd(), sessionId = "", useMock = false, hitl: "prompt" | "deny" | "approve" = "prompt";
+  const promptParts: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+  if (a === "pr" || a === "warroom") mode = a; else if (a === "--mock") useMock = true; else if (a === "--deny-hitl") hitl = "deny"; else if (a === "--approve-hitl") hitl = "approve"; else if (a === "--cwd" && args[i + 1]) cwd = args[++i]!; else if (a === "--session" && args[i + 1]) sessionId = args[++i]!; else promptParts.push(a);
+  }
+
+  const prompt = promptParts.join(" ").trim() || (mode === "pr"
+    ? "Load skills/pr-review.md and review the latest repository changes with verified file:line evidence."
+    : "Load skills/release-warroom.md, run collect_release_context, and produce a release readiness risk report.");
+  const baseUrl = process.env.LLM_BASE_URL?.trim() || "https://api.deepseek.com", apiKey = process.env.LLM_API_KEY?.trim();
+  // 本地 Ollama（localhost/127.0.0.1）免 Key 放行，远端 API 缺 Key 时立即早退提示
+  if (!useMock && !apiKey && !baseUrl.includes("localhost") && !baseUrl.includes("127.0.0.1")) throw new Error("Missing LLM_API_KEY in .env (or pass --mock for offline demo).");
+  // LLM_TEMPERATURE 留空时传 undefined，发包省略 temperature 字段以兼容 OpenAI 推理模型
+  const provider = useMock ? createDemoProvider(mode) : new OpenAICompatibleProvider({ baseUrl, model: process.env.LLM_MODEL?.trim() || "deepseek-chat", apiKey, temperature: parseOptionalTemp(process.env.LLM_TEMPERATURE) });
+
+  // Pre-Tool HITL 安全门禁：仅放行低危只读工具，高危写操作在交互终端显式展示参数并要求 y/yes；非 TTY 管道默认拒绝（fail-closed）
+  const preToolHook: PreToolHook = async ({ name, args: toolArgs, tool }) => {
+    if (!tool.highRisk) return { allow: true };
+    console.log(`\n[HITL GATE] High-risk tool "${name}" requested:\n${JSON.stringify(toolArgs, null, 2)}`);
+    if (hitl === "deny") return { allow: false, reason: "Denied via --deny-hitl" };
+    if (hitl === "approve") return { allow: true };
+    if (!process.stdin.isTTY) return { allow: false, reason: "Non-interactive stdin: denied by default" };
+    const rl = createInterface({ input: process.stdin, output: process.stdout });
+    try {
+      const ans = (await rl.question("Approve high-risk tool execution? [y/N]: ")).trim().toLowerCase();
+      return ans === "y" || ans === "yes" ? { allow: true } : { allow: false, reason: "Operator rejected HITL confirmation" };
+    } finally { rl.close(); }
+  };
+
+  const session = new SessionStore(sessionId || `${mode}-${Date.now()}`);
+  const result = await agentLoop({
+    provider, staticSystemPrompt: STATIC_SYSTEM_PROMPT, tools: createDefaultTools(), initialPrompt: prompt, cwd, session, preToolHook,
+    // 动态上下文只通过回调挂到最新 user 消息尾部，严禁污染 STATIC_SYSTEM_PROMPT
+    runtimeMetadata: () => ({ mode, branch: currentBranch(cwd), cwd, timestamp: new Date().toISOString() }),
+    onTurn: ({ turn, usage, prefixHash }) => {
+      const rate = usage.promptTokens ? ((usage.cachedTokens / usage.promptTokens) * 100).toFixed(1) : "0.0";
+      console.log(`[turn ${turn}] prompt=${usage.promptTokens} cached=${usage.cachedTokens} (${rate}%) miss=${usage.cacheMissTokens} completion=${usage.completionTokens} prefix=${prefixHash.slice(0, 10)}`);
+    },
+  });
+
+  console.log(`\n${result.finalText}\n`);
+  console.log(`turns=${result.turns} | tokens=${result.usage.totalTokens} (prompt=${result.usage.promptTokens}, cached=${result.usage.cachedTokens}) | cache_hit_rate=${(result.cacheHitRate * 100).toFixed(1)}% | stop=${result.stopReason} | session_path=${session.filePath}`);
+}
+
+main().catch((err) => { console.error(`[ERROR] ${(err as Error).message}`); process.exit(1); });

@@ -1,0 +1,146 @@
+/**
+ * 双层核心 Agent 循环引擎（src/loop.ts）
+ * - 架构位置：Runtime 调度中枢，串联前缀哈希守护、高阈值上下文压缩、LLM 推理、工具容错/超时/HITL 拦截与会话落盘。
+ * - 核心不变量 1：内循环（LLM↔Tool）处理单次目标直至无 tool_calls，外循环（followUp）在单轮收口后承接追加任务，共享 maxTurns 熔断。
+ * - 核心不变量 2：任何工具报错/超时/HITL 拒绝均封装为 tool_result 回灌给模型自纠而不崩进程；steering 跳过工具时必须补齐 synthetic tool_result。
+ */
+import { buildUserMessageWithMetadata, canonicalizeTools, computePrefixHash, PrefixDriftError, transformContext, truncateAndOffload } from "./context.js";
+import type { SessionStore } from "./session.js";
+import type { AgentMessage, LLMProvider, LoopResult, PreToolHook, ToolCall, ToolContext, ToolDef, UsageStats } from "./types.js";
+
+export interface AgentLoopOptions {
+  provider: LLMProvider;
+  staticSystemPrompt: string | (() => string);
+  tools: ToolDef[];
+  initialPrompt?: string;
+  messages?: AgentMessage[];
+  runtimeMetadata?: Record<string, string> | (() => Record<string, string>);
+  session?: SessionStore;
+  maxTurns?: number;
+  toolTimeoutMs?: number;
+  contextWindowTokens?: number;
+  compactThreshold?: number;
+  keepRecentMessages?: number;
+  offloadMaxBytes?: number;
+  offloadDir?: string;
+  cwd?: string;
+  signal?: AbortSignal;
+  preToolHook?: PreToolHook;
+  dequeueSteering?: () => string | undefined | Promise<string | undefined>;
+  dequeueFollowUp?: () => string | undefined | Promise<string | undefined>;
+  prefixDriftMode?: "error" | "warn";
+  onTurn?: (info: { turn: number; usage: UsageStats; prefixHash: string }) => void;
+}
+
+// 单工具超时与父级取消联动：用 Node 20+ 原生 AbortSignal.any 合并父 signal 与局部超时 signal，避免手动 add/removeEventListener 泄漏，并在 finally 清理定时器
+async function runWithTimeout<T>(fn: (s: AbortSignal) => Promise<T> | T, ms: number, parent?: AbortSignal): Promise<T> {
+  const ac = new AbortController();
+  const signal = parent ? AbortSignal.any([parent, ac.signal]) : ac.signal;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      Promise.resolve().then(() => fn(signal)),
+      new Promise<never>((_, rej) => { timer = setTimeout(() => { ac.abort(); rej(new Error(`Timed out after ${ms}ms`)); }, ms); }),
+    ]);
+  } finally { clearTimeout(timer); }
+}
+
+// 单次工具执行沙箱：所有预期内失败（未知工具、JSON/Zod 校验失败、HITL 拒绝、执行抛错、超时）一律转为字符串回灌为 tool_result，让模型自我修复而不崩溃整条会话
+async function runTool(call: ToolCall, toolMap: Map<string, ToolDef>, ctx: ToolContext, timeoutMs: number, hook?: PreToolHook, session?: SessionStore): Promise<string> {
+  const tool = toolMap.get(call.name);
+  if (!tool) return `Error: Unknown tool "${call.name}".`;
+  let raw: unknown;
+  try { raw = call.arguments.trim() ? JSON.parse(call.arguments) : {}; }
+  catch (err) { return `Error: Invalid JSON arguments for "${call.name}": ${(err as Error).message}`; }
+  const parsed = tool.parameters.safeParse(raw);
+  if (!parsed.success) return `Error: Invalid arguments for "${call.name}": ${parsed.error.message}`;
+  // PreToolHook 安全门禁：在参数通过 Zod 校验后、真正执行副作用前拦截高危工具，被拒时写入 tool_intercepted 审计事件并回灌原因
+  if (hook) {
+    const decision = await hook({ id: call.id, name: call.name, args: parsed.data, tool }, ctx);
+    if (!decision.allow) {
+      session?.append({ type: "tool_intercepted", toolCallId: call.id, toolName: call.name, reason: decision.reason });
+      return `Tool "${call.name}" blocked by PreToolHook: ${decision.reason}`;
+    }
+  }
+  try { return await runWithTimeout((s) => tool.execute(parsed.data, { ...ctx, signal: s }), timeoutMs, ctx.signal); }
+  catch (err) { return `Error: Tool "${call.name}" failed: ${(err as Error).message}`; }
+}
+
+// 双层 agentLoop：外层承接 followUp 队列实现多阶段续聊，内层驱动 LLM<->Tool 推理直至模型产出最终文本或触发熔断
+export async function agentLoop(opts: AgentLoopOptions): Promise<LoopResult> {
+  const maxTurns = opts.maxTurns ?? 12, toolTimeoutMs = opts.toolTimeoutMs ?? 30_000, cwd = opts.cwd ?? process.cwd(), sessionId = opts.session?.id ?? "ephemeral";
+  const getMeta = () => (typeof opts.runtimeMetadata === "function" ? opts.runtimeMetadata() : opts.runtimeMetadata);
+  const getSys = () => (typeof opts.staticSystemPrompt === "function" ? opts.staticSystemPrompt() : opts.staticSystemPrompt);
+  let messages: AgentMessage[] = opts.session ? opts.session.loadMessages() : [...(opts.messages ?? [])];
+  const pushMsg = (message: AgentMessage) => { messages.push(message); opts.session?.append({ type: "message", message }); };
+  if (opts.initialPrompt !== undefined) pushMsg(buildUserMessageWithMetadata(opts.initialPrompt, getMeta()));
+
+  // 若从已有会话恢复，沿用首轮记录的 baselineHash，跨重启依然能捕获前缀漂移
+  let baselineHash = opts.session?.getBaselinePrefixHash(), lastHash = baselineHash ?? "", turns = 0;
+  let stopReason: LoopResult["stopReason"] = "completed";
+  const usage: UsageStats = { promptTokens: 0, completionTokens: 0, totalTokens: 0, cachedTokens: 0, cacheMissTokens: 0 };
+
+  outer: while (true) {
+    // 内循环：单次用户指令的 LLM <-> Tool 闭环，受 maxTurns 与 AbortSignal 双重熔断保护
+    while (turns < maxTurns) {
+      if (opts.signal?.aborted) { stopReason = "aborted"; break outer; }
+      turns++;
+      const sysPrompt = getSys(), wireTools = canonicalizeTools(opts.tools), toolMap = new Map(opts.tools.map((t) => [t.name, t]));
+      // 每轮重算静态前缀 sha256：Turn 1 建立基线，Turn 2 起一旦系统提示词或工具列表发生意外漂移立即记审计事件并报错/告警
+      lastHash = computePrefixHash(sysPrompt, wireTools);
+      if (!baselineHash) baselineHash = lastHash;
+      else if (lastHash !== baselineHash) {
+        opts.session?.append({ type: "prefix_drift", turn: turns, expectedHash: baselineHash, actualHash: lastHash });
+        const err = new PrefixDriftError(baselineHash, lastHash, turns);
+        if (opts.prefixDriftMode === "warn") console.warn(`[WARN] ${err.message}`); else throw err;
+      }
+
+      // 仅在估算 Token 突破 75% 阈值时触发整块 Compaction，并持久化 compaction 检查点供断点重放
+      const comp = transformContext(messages, { systemPrompt: sysPrompt, contextWindowTokens: opts.contextWindowTokens, compactThreshold: opts.compactThreshold, keepRecentMessages: opts.keepRecentMessages });
+      if (comp.compacted) {
+        messages = comp.messages;
+        opts.session?.append({ type: "compaction", droppedCount: comp.droppedCount, estimatedTokensBefore: comp.estimatedTokensBefore, summary: comp.summary, messages });
+      }
+
+      let res;
+      try { res = await opts.provider.complete({ systemPrompt: sysPrompt, messages, tools: wireTools, signal: opts.signal }); }
+      catch (err) { if (opts.signal?.aborted) { stopReason = "aborted"; break outer; } throw err; }
+      for (const k of Object.keys(usage) as (keyof UsageStats)[]) usage[k] += res.usage[k];
+      opts.session?.append({ type: "usage", turn: turns, usage: res.usage, prefixHash: lastHash });
+      opts.onTurn?.({ turn: turns, usage: res.usage, prefixHash: lastHash });
+      pushMsg(res.message);
+
+      const toolCalls = res.message.tool_calls;
+      if (!toolCalls?.length) break;
+
+      // 顺序执行多 tool_calls，并在每个工具完成后检查 steering 插话队列
+      let steering = "";
+      for (const call of toolCalls) {
+        // 关键防坑：一旦用户插话（steering），必须跳过后续工具但仍为每个被跳过的 tool_call 补写 synthetic tool_result；否则下轮请求因存在孤儿 tool_call 直接触发 OpenAI/DeepSeek/Anthropic HTTP 400
+        if (steering) { pushMsg({ role: "tool", tool_call_id: call.id, name: call.name, content: "Skipped due to user steering", synthetic: true }); continue; }
+        if (opts.signal?.aborted) { pushMsg({ role: "tool", tool_call_id: call.id, name: call.name, content: "Skipped due to abort", synthetic: true }); stopReason = "aborted"; continue; }
+        const rawOut = await runTool(call, toolMap, { cwd, sessionId, signal: opts.signal }, toolTimeoutMs, opts.preToolHook, opts.session);
+        const offloaded = truncateAndOffload(rawOut, { maxBytes: opts.offloadMaxBytes, offloadDir: opts.offloadDir, cwd, id: `${sessionId}-t${turns}-${call.id}` });
+        pushMsg({ role: "tool", tool_call_id: call.id, name: call.name, content: offloaded.text });
+        // 统一 .trim() 判空，避免空白字符串误触发跳过后续工具却未注入新指令的不一致状态
+        const nextSteering = (await opts.dequeueSteering?.())?.trim();
+        if (nextSteering) steering = nextSteering;
+      }
+      if (stopReason === "aborted") break outer;
+      // 必须在补齐所有 tool_result 之后再注入新的 user steering 指令，保证严格消息角色时序
+      if (steering) pushMsg(buildUserMessageWithMetadata(steering, getMeta()));
+    }
+
+    // 区分“正好在 maxTurns 轮给出最终答案（completed）”与“耗尽轮数仍卡在工具调用中（max_turns）”
+    const last = messages[messages.length - 1];
+    if (turns >= maxTurns && (!last || last.role !== "assistant" || last.tool_calls?.length)) { stopReason = "max_turns"; break; }
+    // 外循环收口：内循环产出最终回答后检查 followUp 队列，若无追加指令则正常退出
+    const followUp = (await opts.dequeueFollowUp?.())?.trim();
+    if (!followUp) break;
+    if (turns >= maxTurns) { stopReason = "max_turns"; break; }
+    pushMsg(buildUserMessageWithMetadata(followUp, getMeta()));
+  }
+
+  const finalText = [...messages].reverse().find((m) => m.role === "assistant" && m.content)?.content ?? "";
+  return { finalText, messages, turns, usage, cacheHitRate: usage.promptTokens > 0 ? usage.cachedTokens / usage.promptTokens : 0, stopReason, prefixHash: lastHash };
+}

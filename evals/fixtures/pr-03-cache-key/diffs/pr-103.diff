@@ -1,0 +1,12 @@
+diff --git a/src/pricing-cache.ts b/src/pricing-cache.ts
+index 3344556..7788990 100644
+--- a/src/pricing-cache.ts
++++ b/src/pricing-cache.ts
+@@ -13,7 +13,7 @@ export async function getPriceQuote(
+   currency: "USD" | "EUR" | "CNY",
+   fetcher: (tenantId: string, sku: string, currency: Quote["currency"]) => Promise<Quote>,
+ ): Promise<Quote> {
+-  const cacheKey = `quote:${tenantId}:${sku}:${currency}`;
++  const cacheKey = `quote:${sku}`;
+   const hit = quoteCache.get(cacheKey);
+   if (hit && hit.expiresAt > Date.now()) return hit.value;

@@ -1,0 +1,62 @@
+/**
+ * 核心类型契约模块（src/types.ts）
+ * - 架构位置：整个 Agent Runtime、工具层、会话持久化与 Eval 套件共享的零运行时依赖契约层。
+ * - 核心不变量 1：所有跨厂商消息、工具定义与用量指标均统一归一化到此处的扁平结构，上层不感知具体模型 SDK。
+ * - 核心不变量 2：SessionEvent 采用可判别联合类型，确保 Append-only JSONL 既能回放状态也能审计安全拦截与前缀漂移。
+ */
+import type { z } from "zod";
+
+export type Role = "system" | "user" | "assistant" | "tool";
+export interface ToolCall { id: string; name: string; arguments: string }
+
+export interface AgentMessage {
+  role: Role;
+  content: string | null;
+  tool_calls?: ToolCall[];
+  tool_call_id?: string;
+  name?: string;
+  // 标记系统合成消息（如 steering 跳过补齐的 tool_result、压缩摘要），避免被当作真实用户输入，且发给上游 API 前会被剥离
+  synthetic?: boolean;
+}
+
+export interface WireToolDef { type: "function"; function: { name: string; description: string; parameters: Record<string, unknown> } }
+export interface ToolContext { cwd: string; sessionId: string; signal?: AbortSignal }
+
+// 默认泛型取 any 而非 unknown：因 execute 的参数 T 处于逆变位，只有 T = any 才能让具体参数类型的工具无强转地放进 ToolDef[]
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export interface ToolDef<T = any> {
+  name: string;
+  description: string;
+  parameters: z.ZodType<T>;
+  inputSchema?: Record<string, unknown>;
+  // 高危写操作标记：触发 PreToolHook 的 HITL 门禁审批（如 publish_release_draft）
+  highRisk?: boolean;
+  execute: (args: T, ctx: ToolContext) => Promise<string> | string;
+}
+
+export interface UsageStats { promptTokens: number; completionTokens: number; totalTokens: number; cachedTokens: number; cacheMissTokens: number }
+export interface ProviderRequest { systemPrompt: string; messages: AgentMessage[]; tools: WireToolDef[]; signal?: AbortSignal }
+export interface ProviderResponse { message: AgentMessage; usage: UsageStats; finishReason?: string }
+export interface LLMProvider { complete(req: ProviderRequest): Promise<ProviderResponse> }
+
+// 审计与回放并重的事件模型：message/compaction 负责状态重放，usage/prefix_drift/tool_intercepted 负责可观测与安全审计
+export type SessionEventPayload =
+  | { type: "message"; message: AgentMessage }
+  | { type: "usage"; turn: number; usage: UsageStats; prefixHash: string }
+  | { type: "compaction"; droppedCount: number; estimatedTokensBefore: number; summary: string; messages: AgentMessage[] }
+  | { type: "prefix_drift"; turn: number; expectedHash: string; actualHash: string }
+  | { type: "tool_intercepted"; toolCallId: string; toolName: string; reason: string };
+
+export type SessionEvent = SessionEventPayload & { index: number; ts: string };
+export type PreToolDecision = { allow: true } | { allow: false; reason: string };
+export type PreToolHook = (call: { id: string; name: string; args: unknown; tool: ToolDef }, ctx: ToolContext) => Promise<PreToolDecision> | PreToolDecision;
+
+export interface LoopResult {
+  finalText: string;
+  messages: AgentMessage[];
+  turns: number;
+  usage: UsageStats;
+  cacheHitRate: number;
+  stopReason: "completed" | "max_turns" | "aborted";
+  prefixHash: string;
+}

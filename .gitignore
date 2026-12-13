@@ -1,0 +1,16 @@
+# Secrets & local env
+.env
+.env.*
+!.env.example
+
+# Dependencies & build
+node_modules/
+dist/
+
+# Runtime artifacts & eval reports
+.tmp/
+sessions/
+evals/reports/
+*.log
+!evals/fixtures/**/*.log
+.DS_Store

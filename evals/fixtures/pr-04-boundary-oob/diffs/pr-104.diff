@@ -1,0 +1,18 @@
+diff --git a/src/paginator.ts b/src/paginator.ts
+index 4455667..8899001 100644
+--- a/src/paginator.ts
++++ b/src/paginator.ts
+@@ -7,8 +7,9 @@ export interface AuditEvent {
+ export function paginateEvents(events: AuditEvent[], page: number, pageSize: number): string[] {
+-  const safePage = Math.max(1, page);
+-  const start = (safePage - 1) * pageSize;
+-  return events.slice(start, start + pageSize).map((item) => `${item.ts} ${item.action}`);
++  const start = (page - 1) * pageSize;
++  const end = Math.min(start + pageSize, events.length);
++  const rows: string[] = [];
++  for (let i = start; i <= end; i++) {
++    const item = events[i];
++    rows.push(`${item.ts} ${item.action}`);
++  }
++  return rows;
+ }

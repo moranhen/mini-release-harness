@@ -1,0 +1,15 @@
+diff --git a/src/inventory.ts b/src/inventory.ts
+index 2233445..6677889 100644
+--- a/src/inventory.ts
++++ b/src/inventory.ts
+@@ -6,8 +6,11 @@ export interface StockStore {
+ 
+ export async function reserveStock(store: StockStore, sku: string, qty: number): Promise<boolean> {
+   if (qty <= 0) throw new Error("qty must be positive");
+-  return store.atomicDecrement(sku, qty);
++  const available = await store.getStock(sku);
++  if (available < qty) return false;
++  await store.setStock(sku, available - qty);
++  store.recordAudit(sku, -qty);
++  return true;
+ }

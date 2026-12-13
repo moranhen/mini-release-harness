@@ -1,0 +1,5 @@
+{
+  "sessionTtlSeconds": 900,
+  "previousTtlSeconds": 60,
+  "maxEntries": 50000
+}

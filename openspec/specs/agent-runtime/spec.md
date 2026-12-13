@@ -1,0 +1,100 @@
+# Agent Runtime Specification
+
+## Purpose
+Define the behavioral invariants of the core `mini-release-harness` runtime (`src/types.ts`, `src/provider.ts`, `src/context.ts`, `src/session.ts`, `src/loop.ts`), ensuring deterministic KV-cache reuse, cross-vendor message hygiene, bounded context growth, safe steering/HITL execution, and resumable append-only persistence.
+
+## Requirements
+
+### Requirement: KV-Cache Prefix Determinism and Drift Guard
+The runtime SHALL strictly separate `staticSystemPrompt` from dynamic runtime metadata, serialize tool definitions deterministically by lexicographic tool `name` and recursive `sort_keys`, and verify the prefix `sha256` hash from Turn 2 onward.
+
+#### Scenario: Dynamic metadata stays isolated from the static prefix
+- **WHEN** `agentLoop` constructs a user turn with `runtimeMetadata` (such as timestamp, branch, or `cwd`)
+- **THEN** the runtime SHALL append `<runtime_metadata>` exclusively to the latest `user` message
+- **AND** `staticSystemPrompt` SHALL remain byte-for-byte unchanged across all turns.
+
+#### Scenario: Tool order and schema key order invariance
+- **WHEN** the same set of tools is registered in different array orders or with differently ordered JSON Schema object keys
+- **THEN** `canonicalizeTools()` SHALL sort tools lexicographically by `name` and recursively sort object keys
+- **AND** `computePrefixHash()` SHALL produce the exact same `sha256` digest.
+
+#### Scenario: Unexpected prefix drift on Turn 2 or after session resume
+- **WHEN** the computed prefix `sha256` on Turn 2+ (or on a resumed session) differs from Turn 1's baseline hash
+- **THEN** the runtime SHALL append a `prefix_drift` event to `SessionStore`
+- **AND** SHALL throw `PrefixDriftError` by default (or emit a warning when `prefixDriftMode` is `"warn"`).
+
+---
+
+### Requirement: Cross-Vendor Message Sanitization and Provider Telemetry
+`transformMessages()` SHALL sanitize message histories before provider transmission so tool call IDs are globally unique per conversation and every assistant tool call has a paired tool result; `OpenAICompatibleProvider` SHALL parse cache usage across OpenAI/DeepSeek formats and redact secrets on errors.
+
+#### Scenario: Duplicate or malformed tool_call IDs across turns
+- **WHEN** a conversation contains invalid/overlong `tool_call.id` values or reuses the same ID (such as `call_1`) across multiple assistant turns
+- **THEN** `transformMessages()` SHALL maintain a per-turn `turnIdMap` alongside a conversation-wide `used` set to remap IDs to globally unique `[A-Za-z0-9_-]{1,40}` identifiers (e.g., `call_1`, `call_1_2`)
+- **AND** SHALL rewrite each corresponding `tool.tool_call_id` in lockstep.
+
+#### Scenario: Orphan tool_call or stray tool_result recovery
+- **WHEN** an `assistant` message with `tool_calls` is missing one or more following `tool` results, or a stray `tool` message appears without a preceding `assistant` call
+- **THEN** `transformMessages()` SHALL inject a synthetic `tool` result for each missing `tool_call` immediately after that turn's existing results
+- **AND** SHALL drop stray orphan `tool` messages.
+
+#### Scenario: Cache token extraction and API key redaction
+- **WHEN** `OpenAICompatibleProvider` receives a response from DeepSeek (`prompt_cache_hit_tokens` / `prompt_cache_miss_tokens`) or OpenAI (`prompt_tokens_details.cached_tokens`)
+- **THEN** it SHALL normalize them into `UsageStats.cachedTokens` and `UsageStats.cacheMissTokens`
+- **AND** if an HTTP error response echoes the configured `apiKey`, the thrown error SHALL replace it with `[REDACTED]`.
+
+---
+
+### Requirement: UTF-8 Safe Tool Output Offloading
+`truncateAndOffload()` SHALL offload tool outputs exceeding `maxBytes` (default `4096`) to disk before the output enters message history, keeping an inline preview of at most `maxLines` (default `60`) aligned on valid UTF-8 character boundaries.
+
+#### Scenario: Oversized multi-byte tool output in a custom workspace
+- **WHEN** a tool returns output exceeding `maxBytes` (including CJK or 4-byte emoji characters) inside a workspace `cwd`
+- **THEN** `truncateAndOffload()` SHALL write the complete output to `<cwd>/.tmp/tool-outputs/<id>.log` before appending to `messages`
+- **AND** the inline preview SHALL slice strictly on UTF-8 character boundaries without producing U+FFFD (`\uFFFD`) corruption
+- **AND** the truncation notice SHALL display the `cwd`-relative path (`.tmp/tool-outputs/<id>.log`) so `read_file` can inspect it directly.
+
+---
+
+### Requirement: Threshold-Based Whole-Block Context Compaction
+`transformContext()` SHALL preserve messages untouched below the configured token threshold (default `75%` of `contextWindowTokens`) and SHALL perform single-block structured compaction only when the threshold is exceeded, never using per-turn sliding-window deletion.
+
+#### Scenario: Context stays below compaction threshold
+- **WHEN** estimated tokens are less than or equal to `contextWindowTokens * compactThreshold`
+- **THEN** `transformContext()` SHALL return the original message array unchanged (`compacted: false`).
+
+#### Scenario: Context crosses 75% threshold with atomic tail and user merge
+- **WHEN** estimated tokens exceed `75%` of `contextWindowTokens`
+- **THEN** `transformContext()` SHALL replace the older message block with a single structured `<compacted_context>` summary preserving `## Goal`, `## Key Conclusions`, and `## File Pointers`
+- **AND** SHALL never split an `assistant(tool_calls)` message from its `tool` results in the retained tail
+- **AND** if the first retained tail message has `role: "user"`, it SHALL merge the summary and that user message into one `user` message to prevent consecutive `user` turns.
+
+---
+
+### Requirement: Dual-Layer Agent Loop with Steering, Fault Recovery, and PreToolHook
+`agentLoop()` SHALL run an inner `LLM <-> Tool` loop inside an outer `followUp` loop, enforce `maxTurns`, `AbortSignal`, and per-tool timeouts, convert tool faults into `tool_result` feedback, handle mid-batch user steering cleanly, and gate tool execution through `PreToolHook`.
+
+#### Scenario: Non-empty steering arrives mid-batch during multiple tool_calls
+- **WHEN** an assistant turn returns multiple `tool_calls` and `dequeueSteering()` returns a non-blank instruction after tool 1 completes
+- **THEN** `agentLoop()` SHALL skip executing all subsequent tool calls in that batch
+- **AND** SHALL append a synthetic `tool` message with content `"Skipped due to user steering"` (`synthetic: true`) for every skipped call before injecting the trimmed steering `user` message.
+
+#### Scenario: Blank or whitespace steering input
+- **WHEN** `dequeueSteering()` returns `""` or whitespace-only text
+- **THEN** `agentLoop()` SHALL normalize via `.trim()` and ignore it without skipping subsequent tool calls or injecting an empty `user` message.
+
+#### Scenario: PreToolHook rejection and tool runtime fault recovery
+- **WHEN** `PreToolHook` returns `{ allow: false, reason }` or a tool throws, times out, or fails JSON/Zod validation
+- **THEN** `agentLoop()` SHALL NOT crash the loop
+- **AND** on hook rejection SHALL append a `tool_intercepted` session event and feed the rejection reason back as a `tool_result` without invoking `tool.execute`.
+
+---
+
+### Requirement: Append-Only Session Persistence and Checkpoint Resume
+`SessionStore` SHALL persist all runtime events append-only to `sessions/<id>.jsonl` and support index-based slicing and cross-restart state restoration.
+
+#### Scenario: Slicing events and resuming from disk
+- **WHEN** a new `SessionStore` instance opens an existing `sessions/<id>.jsonl`
+- **THEN** `getEvents(fromIndex, toIndex)` SHALL return the requested event slice
+- **AND** `loadMessages()` SHALL reconstruct the latest message buffer (honoring `compaction` checkpoints)
+- **AND** `getBaselinePrefixHash()` SHALL recover Turn 1's `prefixHash` while continuing sequential event indexing on subsequent appends.
