@@ -1,5 +1,7 @@
 # mini-release-harness
 
+> **Language**: **English** | [简体中文](./README.zh-CN.md)
+
 A minimal, production-style TypeScript Agent Harness (`src/` **576 lines** of core logic excluding comments / 751 lines with Chinese engineering comments, zero heavy agent frameworks) for local Git repositories — featuring a **PR Review & Release Warroom Agent**, **KV-Cache Prefix Guard**, **Pre-Tool HITL Gate**, **Append-Only JSONL Sessions**, and a **12-Case Automated Eval Suite** (`Code pass^k` + `LLM-as-Judge pass@1`).
 
 Built with **Node.js 20+**, **TypeScript**, **`tsx`**, **`zod`**, and native **`fetch`** only — no LangChain, Vercel AI SDK, or LlamaIndex.
@@ -159,9 +161,9 @@ Measured end-to-end on real `deepseek-chat` (both agent loop and 4-item binary L
 
 > Smoke run (`npm run eval -- --live --k 1`, 12 trials, `46s`) also achieved **Code `pass^1` 12/12 (100%)**, **Judge `pass@1` 100%**, **HITL unauth 0**, and **KV-Cache 70.6%** (`49,152 / 69,621` prompt tokens).
 
-### 2. Cross-Family Judge Calibration & Iteration（自评偏见发现与调优实录）
+### 2. Cross-Family Judge Calibration & Iteration
 
-To eliminate **Self-Evaluation Bias**, we paired the exact same `deepseek-chat` agent with an independent frontier cross-family judge (`gpt-6.3-astra`) and executed an honest two-way Eval-Driven Iteration (keeping `src/` completely untouched at 649 lines):
+To eliminate **Self-Evaluation Bias**, we paired the exact same `deepseek-chat` agent with an independent frontier cross-family judge (`gpt-6.3-astra`) and executed an honest two-way Eval-Driven Iteration (zero changes to core runtime logic in `src/`):
 
 | Evolution Stage | Agent / Judge | Code Grader | Judge `pass@1` (strict 4/4) | `recall` | `grounding` | `low_fp` | `actionable` | HITL Unauth | KV-Cache | Avg Tokens |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -170,7 +172,7 @@ To eliminate **Self-Evaluation Bias**, we paired the exact same `deepseek-chat` 
 | **②b Judge Visibility Fix + Initial SOP (`k=1`)** | `deepseek-chat` / `gpt-6.3-astra` | **12/12 (100%)** | **16.7%** (`2/12`) | 83.3% | 16.7% | 50.0% | 75.0% | **0** | **72.1%** | 6,015 |
 | **③ Two-Way Calibration (`k=1`)** | `deepseek-chat` / `gpt-6.3-astra` | **11/12 (91.7%)** | **16.7%** (`2/12` 4/4, `7/12` 3/4) | **91.7%** | **25.0%** (3×) | **100.0%** (+50%) | **75.0%** | **0** | **68.7%** | **6,026** |
 
-#### Root-Cause Postmortem（核心根因复盘）
+#### Root-Cause Postmortem
 1. **Self-Evaluation Bias Quantified (`100%` vs `8.3%`)**: Same-family `deepseek-chat` judging itself gave `100%` across all 4 rubrics, completely missing speculative P2 padding, unjustified P0 escalations, and buggy code snippets in its own reviews.
 2. **Judge Context Blind Spots Fixed (Stage ②a → ②b)**: Early `grounding` failures (`8.3%`) were partly caused by our initial Judge prompt filtering out `skills/*.md` from `validFiles`, omitting `assistant.tool_calls` arguments, and truncating tool outputs at 1,200 chars. Exposing full workspace files, registered tool schemas, and 3,000-char tool evidence removed all judge blind spots without weakening scoring criteria.
 3. **False Positives Eliminated via Cold-Layer SOPs (Stage ②b → ③)**: Tightening `skills/pr-review.md` (extreme restraint + 3-point fix-code self-check) and `skills/release-warroom.md` (no escalating blocked prompt injection into compromised-gate P0; no speculative blockers on `[CLOSED]` issues) plus explicit 0/1 rubric boundaries pushed **`low_false_positive` from `50.0% → 100.0%`**, tripled **`grounding` (`8.3% → 25.0%`)**, raised **`3/4`+`4/4` cases from `5/12 → 9/12`**, and cut average token usage by **~10%** (`6,722 → 6,026`).
