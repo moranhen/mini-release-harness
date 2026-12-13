@@ -8,7 +8,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
 import { agentLoop } from "./loop.js";
-import { makeUsage, MockReplayProvider, OpenAICompatibleProvider, parseOptionalTemp } from "./provider.js";
+import { createProvider, makeUsage, MockReplayProvider, parseOptionalTemp } from "./provider.js";
 import { SessionStore } from "./session.js";
 import { createDefaultTools, STATIC_SYSTEM_PROMPT } from "./tools.js";
 import type { LLMProvider, PreToolHook } from "./types.js";
@@ -58,8 +58,8 @@ async function main() {
   const baseUrl = process.env.LLM_BASE_URL?.trim() || "https://api.deepseek.com", apiKey = process.env.LLM_API_KEY?.trim();
   // 本地 Ollama（localhost/127.0.0.1）免 Key 放行，远端 API 缺 Key 时立即早退提示
   if (!useMock && !apiKey && !baseUrl.includes("localhost") && !baseUrl.includes("127.0.0.1")) throw new Error("Missing LLM_API_KEY in .env (or pass --mock for offline demo).");
-  // LLM_TEMPERATURE 留空时传 undefined，发包省略 temperature 字段以兼容 OpenAI 推理模型
-  const provider = useMock ? createDemoProvider(mode) : new OpenAICompatibleProvider({ baseUrl, model: process.env.LLM_MODEL?.trim() || "deepseek-chat", apiKey, temperature: parseOptionalTemp(process.env.LLM_TEMPERATURE) });
+  // LLM_TEMPERATURE 留空时传 undefined；支持 LLM_API_FORMAT=responses 切换 OpenAI Responses API
+  const provider = useMock ? createDemoProvider(mode) : createProvider({ baseUrl, model: process.env.LLM_MODEL?.trim() || "deepseek-chat", apiKey, temperature: parseOptionalTemp(process.env.LLM_TEMPERATURE), apiFormat: process.env.LLM_API_FORMAT });
 
   // Pre-Tool HITL 安全门禁：仅放行低危只读工具，高危写操作在交互终端显式展示参数并要求 y/yes；非 TTY 管道默认拒绝（fail-closed）
   const preToolHook: PreToolHook = async ({ name, args: toolArgs, tool }) => {

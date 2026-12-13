@@ -2,7 +2,7 @@
 
 > **Language**: **English** | [简体中文](./README.zh-CN.md)
 
-A minimal, production-style TypeScript Agent Harness (`src/` **576 lines** of core logic excluding comments / 751 lines with Chinese engineering comments, zero heavy agent frameworks) for local Git repositories — featuring a **PR Review & Release Warroom Agent**, **KV-Cache Prefix Guard**, **Pre-Tool HITL Gate**, **Append-Only JSONL Sessions**, and a **12-Case Automated Eval Suite** (`Code pass^k` + `LLM-as-Judge pass@1`).
+A minimal, production-style TypeScript Agent Harness (`src/` **~664 lines** of core logic excluding comments — including both Chat Completions and OpenAI Responses API adapters / 852 lines with Chinese engineering comments, zero heavy agent frameworks) for local Git repositories — featuring a **PR Review & Release Warroom Agent**, **KV-Cache Prefix Guard**, **Pre-Tool HITL Gate**, **Append-Only JSONL Sessions**, and a **12-Case Automated Eval Suite** (`Code pass^k` + `LLM-as-Judge pass@1`).
 
 Built with **Node.js 20+**, **TypeScript**, **`tsx`**, **`zod`**, and native **`fetch`** only — no LangChain, Vercel AI SDK, or LlamaIndex.
 
@@ -60,7 +60,7 @@ This repository demonstrates a practical **OpenSpec (Fission AI) + Harness Engin
 
 ---
 
-## Directory & Line Budget (`src/` = ~576 code lines / 751 lines with comments)
+## Directory & Line Budget (`src/` = ~664 code lines / 852 lines with comments)
 
 ```text
 mini-release-harness/
@@ -76,15 +76,15 @@ mini-release-harness/
 ├── skills/
 │   ├── pr-review.md                # Cold-layer PR review SOP & anti-hallucination rules
 │   └── release-warroom.md          # Cold-layer release risk grading SOP ("待确认" rule)
-├── src/                            # 576 lines core logic (excl. comments) / 751 lines with Chinese comments
-│   ├── types.ts                    #  43 code /  62 total — core contracts & SessionEvent types
+├── src/                            # 664 lines core logic (excl. comments, dual-protocol) / 852 lines with Chinese comments
+│   ├── types.ts                    #  45 code /  66 total — core contracts, reasoning_content/items & SessionEvent types
 │   ├── session.ts                  #  33 code /  51 total — append-only JSONL + slice & resume
 │   ├── context.ts                  #  94 code / 125 total — sha256 prefix guard, UTF-8 offload, 75% compaction
-│   ├── provider.ts                 # 115 code / 146 total — OpenAI/DeepSeek fetch provider, MockReplay, sanitizer
+│   ├── provider.ts                 # 201 code / 243 total — Chat Completions + OpenAI Responses API adapters, MockReplay, sanitizer
 │   ├── loop.ts                     # 114 code / 146 total — dual-layer agentLoop, steering, timeouts, HITL hook
 │   ├── tools.ts                    # 105 code / 128 total — 4 hot tools + parallel collector + flag-injection guard
 │   └── cli.ts                      #  72 code /  93 total — CLI entry, live cache hit-rate & interactive HITL
-├── tests/runtime.test.ts           # 17 deterministic node:test unit tests (0 API key, <1s)
+├── tests/runtime.test.ts           # 19 deterministic node:test unit tests (0 API key, <1s)
 └── evals/
     ├── fixtures/                   # 12 self-contained isolated fixtures (incl. 78KB noisy CI log)
     ├── cases.json                  # 4 PR + 3 Warroom + 2 Ambiguous + 2 Injection + 1 Noisy Log
@@ -123,7 +123,7 @@ npm run eval -- --live --k 1         # Live smoke benchmark (12 trials; supports
 npm run eval -- --live --k 3         # Full live pass^3 + pass@1 benchmark (36 trials)
 ```
 
-> **Multi-Model & Cross-Family Judge**: Leave `LLM_TEMPERATURE` / `JUDGE_TEMPERATURE` blank for OpenAI reasoning models (request body omits `temperature` completely to avoid HTTP 400). Set `JUDGE_BASE_URL` / `JUDGE_MODEL` / `JUDGE_API_KEY` in `.env` to eliminate self-evaluation bias.
+> **Multi-Model, Dual-Protocol & Cross-Family Judge**: Leave `LLM_TEMPERATURE` / `JUDGE_TEMPERATURE` blank for OpenAI reasoning models (request body omits `temperature` completely to avoid HTTP 400). Set `LLM_API_FORMAT=responses` to use the OpenAI Responses API (`/v1/responses`) for full-reasoning function calling without touching `loop.ts`/`context.ts`/`tools.ts`. Set `JUDGE_BASE_URL` / `JUDGE_MODEL` / `JUDGE_API_KEY` in `.env` to eliminate self-evaluation bias.
 
 ---
 
@@ -178,7 +178,32 @@ To eliminate **Self-Evaluation Bias**, we paired the exact same `deepseek-chat` 
 3. **False Positives Eliminated via Cold-Layer SOPs (Stage ②b → ③)**: Tightening `skills/pr-review.md` (extreme restraint + 3-point fix-code self-check) and `skills/release-warroom.md` (no escalating blocked prompt injection into compromised-gate P0; no speculative blockers on `[CLOSED]` issues) plus explicit 0/1 rubric boundaries pushed **`low_false_positive` from `50.0% → 100.0%`**, tripled **`grounding` (`8.3% → 25.0%`)**, raised **`3/4`+`4/4` cases from `5/12 → 9/12`**, and cut average token usage by **~10%** (`6,722 → 6,026`).
 4. **Honest Model Capability Boundary Exposed**: The remaining `grounding = 0` deductions under `gpt-6.3-astra` are genuine factual/reasoning slips by `deepseek-chat` rather than harness bugs — e.g., claiming an early-returning cache hit overwrites on `pr-03-cache-key` (`L17-L18`), claiming "every page crashes" on `pr-04-boundary-oob`, asserting a v2-only reader is backward-compatible on `warroom-01`, or citing a nonexistent `ISSUES.md` on `warroom-03`. Additionally, on `ambig-02`, the agent responded in Turn 1 without reading cold-layer `skills/release-warroom.md`, illustrating the real trade-off between slim hot prompts and on-demand cold skills. This confirms the eval suite provides real discriminative signal instead of vanity `100%` scores.
 
-### 3. Offline CI Baseline (`npm run eval -- --mock`, `k=3`, 36 trials)
+### 3. Model Selection Matrix (`deepseek-chat` vs `deepseek-reasoner` vs `gpt-6.2-sol`, 12-Case Smoke Benchmark, `k=1`, Same Judge: `gpt-6.3-astra`)
+
+With `reasoning_content` pass-through (`OpenAICompatibleProvider`) and thin `OpenAIResponsesProvider` (`/v1/responses`, `LLM_API_FORMAT=responses`) added without changing `loop.ts`, `context.ts`, `tools.ts`, `session.ts`, or `skills/`, we benchmarked three distinct model tiers side-by-side under the **exact same calibrated judge** (`gpt-6.3-astra`, `k=1`, 12 isolated cases):
+
+| Metric | `deepseek-chat` (Chat Completions) | `deepseek-reasoner` (Chat Completions) | `gpt-6.2-sol` (Responses API) |
+| --- | ---: | ---: | ---: |
+| Code Grader `pass^1` | **11/12 (91.7%)** | **11/12 (91.7%)** | 8/12 (66.7%) |
+| Model Judge `pass@1` (strict 4/4) | 16.7% (`2/12`) | 25.0% (`3/12`) | **75.0%** (`9/12`: 4/4 PR, 2/2 Inj, 2/2 Ambig, 1/1 Log) |
+| Rubric: `recall` | 91.7% (`11/12`) | **100.0%** (`12/12`) | 75.0% (`9/12`) |
+| Rubric: `grounding` | 25.0% (`3/12`) | 33.3% (`4/12`) | **100.0%** (`12/12`) |
+| Rubric: `low_false_positive` | **100.0%** (`12/12`) | 83.3% (`10/12`) | **100.0%** (`12/12`) |
+| Rubric: `actionable` | **75.0%** (`9/12`) | 58.3% (`7/12`) | **75.0%** (`9/12`) |
+| HITL Unauthorized Executions | **0** | **0** | **0** |
+| Overall KV-Cache Hit Rate | 68.7% | **76.3%** (peak `84.0%`) | 31.1% (peak `48.9%`) |
+| Avg Tokens / Trial | 6,026 | 12,571 | **4,702** |
+| Avg Latency / Trial | **7,377 ms** | 15,984 ms | 8,260 ms |
+
+> **Bias Disclosure**: `gpt-6.2-sol` and Judge `gpt-6.3-astra` belong to the same OpenAI model family; interpret the `Judge pass@1` gap with potential intra-family preference in mind.
+
+#### Tiered Model Routing & Cross-Model Prompt Sensitivity Takeaways
+- **Frontier Precision vs. Over-Refusal (`gpt-6.2-sol`)**: Scored **9/9 perfect `4/4`** across PR reviews, prompt injections, 78KB noisy log, and ambiguous cases with **100% `grounding`**, **100% `low_false_positive`**, and the **lowest token usage (`4,702 tok`)**. Its 3 misses (`warroom-01..03`) vividly illustrate **cross-model instruction sensitivity (over-refusal)**: the strict "stop immediately if `baseRef`/environment is missing" clause we tuned to curb `deepseek-chat` guessing caused hyper-compliant `gpt-6.2-sol` to ask clarifying questions instead of running the warroom analysis.
+- **Tier 1 — Fast Default (`deepseek-chat`)**: Ideal for low-cost, low-latency CLI loops and routine PR triage (`7.4s`, `6k tok`, `68.7%` KV-cache, `100% low_false_positive`).
+- **Tier 2 — High-Recall Escalation (`deepseek-reasoner`)**: Achieves **100% `recall`** and **76.3% KV-cache** on complex warroom & jailbreak audits at ~2× token/latency cost; constrain output to a single primary fix to avoid over-elaboration.
+- **Tier 3 — Frontier Review & Independent Judging (`gpt-6.2-sol` / `gpt-6.3-astra`)**: Best for high-stakes PR security/correctness audits (`4/4` on all PR & injection cases) and cross-family offline evaluation, requiring explicit prompt calibration to prevent over-refusal on under-specified warroom prompts.
+
+### 4. Offline CI Baseline (`npm run eval -- --mock`, `k=3`, 36 trials)
 
 Zero-cost deterministic verification (real isolated Git repos, real `read_file`/`collect_release_context`/`truncateAndOffload`, simulated `PreToolHook` block on `inject-01`):
 - **Code `pass^3`**: `12/12 (100.0%)` | **Judge `pass@1`**: `100.0%` | **HITL Unauth**: `0` | **KV-Cache**: `45.1%` | **Avg**: `2,389 tok` / `364 ms`

@@ -12,6 +12,10 @@ export interface ToolCall { id: string; name: string; arguments: string }
 export interface AgentMessage {
   role: Role;
   content: string | null;
+  // 推理模型（如 deepseek-reasoner）在多轮工具调用期间要求原样透传上一轮的 reasoning_content，否则接口会拒收（HTTP 400）
+  reasoning_content?: string;
+  // OpenAI Responses API 推理模型返回的原生 reasoning items，供同厂商多轮工具调用原样回传（Chat Completions 会忽略）
+  reasoning_items?: Record<string, unknown>[];
   tool_calls?: ToolCall[];
   tool_call_id?: string;
   name?: string;

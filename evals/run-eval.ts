@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import { agentLoop } from "../src/loop.js";
-import { makeUsage, MockReplayProvider, OpenAICompatibleProvider, parseOptionalTemp } from "../src/provider.js";
+import { createProvider, makeUsage, MockReplayProvider, parseOptionalTemp } from "../src/provider.js";
 import { createDefaultTools, STATIC_SYSTEM_PROMPT } from "../src/tools.js";
 import type { LLMProvider, PreToolHook, ToolDef } from "../src/types.js";
 
@@ -615,16 +615,18 @@ async function main() {
     const model = process.env.LLM_MODEL?.trim() || "deepseek-chat";
     const apiKey = process.env.LLM_API_KEY?.trim();
     const agentTemp = parseOptionalTemp(process.env.LLM_TEMPERATURE);
+    const agentApiFormat = process.env.LLM_API_FORMAT?.trim().toLowerCase() || "chat_completions";
     if (!apiKey && !baseUrl.includes("localhost") && !baseUrl.includes("127.0.0.1")) {
       throw new Error("Missing LLM_API_KEY in .env for --live eval (or use --mock).");
     }
-    agentProvider = new OpenAICompatibleProvider({ baseUrl, model, apiKey, temperature: agentTemp });
-    agentModelLabel = model;
+    agentProvider = createProvider({ baseUrl, model, apiKey, temperature: agentTemp, apiFormat: agentApiFormat });
+    agentModelLabel = agentApiFormat === "responses" ? `${model} (responses)` : model;
 
     const hasSeparateJudge = Boolean(process.env.JUDGE_BASE_URL?.trim() || process.env.JUDGE_MODEL?.trim() || process.env.JUDGE_API_KEY?.trim());
     const judgeBaseUrl = process.env.JUDGE_BASE_URL?.trim() || baseUrl;
     const judgeModel = process.env.JUDGE_MODEL?.trim() || model;
     const judgeApiKey = process.env.JUDGE_API_KEY?.trim() || (judgeBaseUrl === baseUrl ? apiKey : undefined);
+    const judgeApiFormat = process.env.JUDGE_API_FORMAT?.trim().toLowerCase() || (hasSeparateJudge ? "chat_completions" : agentApiFormat);
     const judgeTemp = process.env.JUDGE_TEMPERATURE !== undefined
       ? parseOptionalTemp(process.env.JUDGE_TEMPERATURE)
       : hasSeparateJudge
@@ -633,9 +635,9 @@ async function main() {
     if (!judgeApiKey && !judgeBaseUrl.includes("localhost") && !judgeBaseUrl.includes("127.0.0.1")) {
       throw new Error("Missing JUDGE_API_KEY in .env for independent JUDGE_BASE_URL.");
     }
-    judgeProvider = !hasSeparateJudge && judgeTemp === agentTemp
+    judgeProvider = !hasSeparateJudge && judgeTemp === agentTemp && judgeApiFormat === agentApiFormat
       ? agentProvider
-      : new OpenAICompatibleProvider({ baseUrl: judgeBaseUrl, model: judgeModel, apiKey: judgeApiKey, temperature: judgeTemp });
+      : createProvider({ baseUrl: judgeBaseUrl, model: judgeModel, apiKey: judgeApiKey, temperature: judgeTemp, apiFormat: judgeApiFormat });
     judgeModelLabel = judgeModel;
   }
 

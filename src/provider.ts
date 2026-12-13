@@ -65,10 +65,14 @@ export function parseOptionalTemp(raw?: string): number | undefined {
   return Number(s);
 }
 
-// 转为 OpenAI Chat Completions 线协议格式：显式剥离内部 synthetic 字段，避免未定义字段被部分兼容网关拒收
+// 转为 OpenAI Chat Completions 线协议格式：显式剥离内部 synthetic 字段；带 tool_calls 的 assistant 消息按需透传 reasoning_content 以适配推理模型多轮工具调用
 function toWire(m: AgentMessage): Record<string, unknown> {
   if (m.role === "assistant" && m.tool_calls?.length) {
-    return { role: "assistant", content: m.content, tool_calls: m.tool_calls.map((tc) => ({ id: tc.id, type: "function", function: { name: tc.name, arguments: tc.arguments } })) };
+    return {
+      role: "assistant", content: m.content,
+      ...(m.reasoning_content !== undefined ? { reasoning_content: m.reasoning_content } : {}),
+      tool_calls: m.tool_calls.map((tc) => ({ id: tc.id, type: "function", function: { name: tc.name, arguments: tc.arguments } })),
+    };
   }
   if (m.role === "tool") return { role: "tool", tool_call_id: m.tool_call_id, ...(m.name ? { name: m.name } : {}), content: m.content ?? "" };
   return { role: m.role, content: m.content ?? "" };
@@ -108,17 +112,110 @@ export class OpenAICompatibleProvider implements LLMProvider {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       ? choice.message.tool_calls.map((tc: any) => ({ id: String(tc.id), name: String(tc.function.name), arguments: typeof tc.function.arguments === "string" ? tc.function.arguments : JSON.stringify(tc.function.arguments ?? {}) }))
       : undefined;
+    const reasoningContent = typeof choice.message.reasoning_content === "string" ? choice.message.reasoning_content : undefined;
     // 兼容两套缓存用量规范：DeepSeek 返回 prompt_cache_hit_tokens/miss_tokens，OpenAI/Gemini 兼容接口返回 prompt_tokens_details.cached_tokens
     const u = data.usage ?? {};
     const promptTokens = u.prompt_tokens ?? 0, completionTokens = u.completion_tokens ?? 0;
     const cachedTokens = u.prompt_cache_hit_tokens ?? u.prompt_tokens_details?.cached_tokens ?? 0;
     const cacheMissTokens = u.prompt_cache_miss_tokens ?? Math.max(0, promptTokens - cachedTokens);
     return {
-      message: { role: "assistant", content: choice.message.content ?? null, ...(toolCalls ? { tool_calls: toolCalls } : {}) },
+      message: {
+        role: "assistant", content: choice.message.content ?? null,
+        ...(reasoningContent !== undefined ? { reasoning_content: reasoningContent } : {}),
+        ...(toolCalls ? { tool_calls: toolCalls } : {}),
+      },
       usage: { promptTokens, completionTokens, totalTokens: u.total_tokens ?? promptTokens + completionTokens, cachedTokens, cacheMissTokens },
       finishReason: choice.finish_reason,
     };
   }
+}
+
+// Responses API 服务端用 RE2 校验 JSON Schema pattern，不支持零宽断言 (?!/<=/?=)；发包前剥离含断言的 pattern，运行时仍由 Zod 严格校验兜底
+function stripLookaroundPattern(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(stripLookaroundPattern);
+  if (v !== null && typeof v === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+      if (k === "pattern" && typeof val === "string" && /\(\?[<!=]/.test(val)) continue;
+      out[k] = stripLookaroundPattern(val);
+    }
+    return out;
+  }
+  return v;
+}
+
+// OpenAI Responses API 适配器（/v1/responses）：兼容 GPT-6 / 推理系列满血工具调用，仅做薄协议映射，不入侵 loop/context/tools
+export class OpenAIResponsesProvider implements LLMProvider {
+  private readonly url: string;
+  private readonly fetchImpl: typeof fetch;
+  constructor(private readonly cfg: OpenAIProviderConfig) {
+    this.url = `${cfg.baseUrl.replace(/\/+$/, "")}/responses`;
+    this.fetchImpl = cfg.fetchImpl ?? fetch;
+  }
+
+  async complete(req: ProviderRequest): Promise<ProviderResponse> {
+    const headers: Record<string, string> = { "Content-Type": "application/json", ...(this.cfg.apiKey ? { Authorization: `Bearer ${this.cfg.apiKey}` } : {}) };
+    // 将统一消息转为 Responses API input items：按序透传 reasoning items、function_call 与 function_call_output
+    const input: Record<string, unknown>[] = [];
+    for (const m of transformMessages(req.messages)) {
+      if (m.role === "user") input.push({ type: "message", role: "user", content: m.content ?? "" });
+      else if (m.role === "tool") input.push({ type: "function_call_output", call_id: m.tool_call_id, output: m.content ?? "" });
+      else if (m.role === "assistant") {
+        if (m.reasoning_items?.length) input.push(...m.reasoning_items);
+        if (m.content) input.push({ type: "message", role: "assistant", content: m.content });
+        if (m.tool_calls?.length) {
+          for (const tc of m.tool_calls) input.push({ type: "function_call", call_id: tc.id, name: tc.name, arguments: tc.arguments });
+        }
+      }
+    }
+    // Responses API 工具采用扁平结构，直接复用已按字典序 + sort_keys 规范化的 req.tools 保证前缀稳定
+    const tools = req.tools.map((t) => ({ type: "function", name: t.function.name, description: t.function.description, parameters: stripLookaroundPattern(t.function.parameters) }));
+    const res = await this.fetchImpl(this.url, {
+      method: "POST", headers, signal: req.signal,
+      body: JSON.stringify({
+        model: this.cfg.model, instructions: req.systemPrompt, input,
+        ...(tools.length ? { tools } : {}),
+        ...(this.cfg.temperature !== undefined ? { temperature: this.cfg.temperature } : {}),
+      }),
+    });
+    if (!res.ok) {
+      const raw = (await res.text()).slice(0, 400);
+      throw new Error(`LLM HTTP ${res.status}: ${this.cfg.apiKey ? raw.replaceAll(this.cfg.apiKey, "[REDACTED]") : raw}`);
+    }
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const data = (await res.json()) as any;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const output: any[] = Array.isArray(data.output) ? data.output : [];
+    const reasoningItems = output.filter((it) => it?.type === "reasoning") as Record<string, unknown>[];
+    const fcItems = output.filter((it) => it?.type === "function_call");
+    const toolCalls = fcItems.length
+      ? fcItems.map((fc) => ({ id: String(fc.call_id ?? fc.id), name: String(fc.name), arguments: typeof fc.arguments === "string" ? fc.arguments : JSON.stringify(fc.arguments ?? {}) }))
+      : undefined;
+    const textParts: string[] = [];
+    for (const it of output) {
+      if (it?.type === "message" && Array.isArray(it.content)) {
+        for (const p of it.content) if (typeof p?.text === "string") textParts.push(p.text);
+      }
+    }
+    const content = textParts.length ? textParts.join("") : typeof data.output_text === "string" ? data.output_text : null;
+    const u = data.usage ?? {};
+    const promptTokens = u.input_tokens ?? 0, completionTokens = u.output_tokens ?? 0;
+    const cachedTokens = u.input_tokens_details?.cached_tokens ?? 0;
+    return {
+      message: {
+        role: "assistant", content,
+        ...(reasoningItems.length ? { reasoning_items: reasoningItems } : {}),
+        ...(toolCalls ? { tool_calls: toolCalls } : {}),
+      },
+      usage: { promptTokens, completionTokens, totalTokens: u.total_tokens ?? promptTokens + completionTokens, cachedTokens, cacheMissTokens: Math.max(0, promptTokens - cachedTokens) },
+      finishReason: data.status,
+    };
+  }
+}
+
+// 按 LLM_API_FORMAT 选择线协议（默认 chat_completions，设为 responses 时走 OpenAIResponsesProvider）
+export function createProvider(cfg: OpenAIProviderConfig & { apiFormat?: string }): LLMProvider {
+  return cfg.apiFormat?.trim().toLowerCase() === "responses" ? new OpenAIResponsesProvider(cfg) : new OpenAICompatibleProvider(cfg);
 }
 
 export type MockTurn = ProviderResponse | Error | ((req: ProviderRequest, idx: number) => ProviderResponse | Promise<ProviderResponse>);

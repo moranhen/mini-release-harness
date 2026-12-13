@@ -1,7 +1,7 @@
 # AGENTS.md — mini-release-harness
 
 ## Directory Map
-- `src/`: Core runtime (`types.ts`, `provider.ts`, `context.ts`, `session.ts`, `loop.ts`, `tools.ts`, `cli.ts`) — keep core logic within 450–650 lines (~576 lines excluding comments; 751 lines with Chinese engineering comments).
+- `src/`: Core runtime (`types.ts`, `provider.ts`, `context.ts`, `session.ts`, `loop.ts`, `tools.ts`, `cli.ts`) — keep core logic lean (~586 lines Chat Completions / ~664 lines with OpenAI Responses API adapter, excluding comments).
 - `skills/`: Cold-layer SOPs (`pr-review.md`, `release-warroom.md`) loaded on demand via `read_file`.
 - `openspec/specs/`: Living OpenSpec contracts (`agent-runtime`, `release-tools`, `eval-harness`); new sessions read only the relevant domain on demand.
 - `openspec/changes/archive/`: Historical archived change deltas — do NOT read by default unless auditing past decisions.

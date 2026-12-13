@@ -15,9 +15,11 @@ import {
 } from "../src/context.js";
 import { agentLoop } from "../src/loop.js";
 import {
+  createProvider,
   makeUsage,
   MockReplayProvider,
   OpenAICompatibleProvider,
+  OpenAIResponsesProvider,
   parseOptionalTemp,
   transformMessages,
 } from "../src/provider.js";
@@ -204,6 +206,166 @@ describe("provider.ts — transformMessages & OpenAICompatibleProvider", () => {
     await zeroTempProvider.complete({ systemPrompt: "S", messages: [{ role: "user", content: "hi" }], tools: [] });
     assert.equal("temperature" in sentBodies[0]!, false);
     assert.equal(sentBodies[1]!.temperature, 0);
+  });
+
+  it("preserves and forwards reasoning_content across multi-turn tool calls without affecting non-reasoning models", async () => {
+    const capturedPayloads: Array<{ messages: Array<Record<string, unknown>> }> = [];
+    let callNum = 0;
+    const reasonerProvider = new OpenAICompatibleProvider({
+      baseUrl: "https://api.deepseek.com",
+      model: "deepseek-reasoner",
+      fetchImpl: async (_u, init) => {
+        capturedPayloads.push(JSON.parse(String(init?.body)) as { messages: Array<Record<string, unknown>> });
+        callNum++;
+        if (callNum === 1) {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: null,
+                    reasoning_content: "Step 1: inspect target file before answering.",
+                    tool_calls: [{ id: "rc_1", function: { name: "ping", arguments: "{}" } }],
+                  },
+                },
+              ],
+              usage: { prompt_tokens: 100, completion_tokens: 30 },
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: "Done after reasoning.", reasoning_content: "Step 2: synthesize." } }],
+            usage: { prompt_tokens: 180, completion_tokens: 20, prompt_cache_hit_tokens: 100 },
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    const pingTool: ToolDef = { name: "ping", description: "Ping", parameters: z.object({}), execute: () => "pong" };
+    const run = await agentLoop({
+      provider: reasonerProvider,
+      staticSystemPrompt: "STATIC",
+      tools: [pingTool],
+      initialPrompt: "Run ping",
+    });
+
+    assert.equal(run.finalText, "Done after reasoning.");
+    assert.equal(capturedPayloads.length, 2);
+    // Turn 2 wire payload must include reasoning_content on the assistant(tool_calls) message
+    const assistantWire = capturedPayloads[1]!.messages.find((m) => m.role === "assistant");
+    assert.equal(assistantWire?.reasoning_content, "Step 1: inspect target file before answering.");
+
+    // Non-reasoning model without reasoning_content must NOT emit the key
+    const nonReasonerBodies: Array<{ messages: Array<Record<string, unknown>> }> = [];
+    const plainProvider = new OpenAICompatibleProvider({
+      baseUrl: "https://api.deepseek.com",
+      model: "deepseek-chat",
+      fetchImpl: async (_u, init) => {
+        nonReasonerBodies.push(JSON.parse(String(init?.body)) as { messages: Array<Record<string, unknown>> });
+        return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }], usage: {} }), { status: 200 });
+      },
+    });
+    await plainProvider.complete({
+      systemPrompt: "STATIC",
+      messages: [
+        { role: "user", content: "hi" },
+        { role: "assistant", content: null, tool_calls: [{ id: "c1", name: "ping", arguments: "{}" }] },
+        { role: "tool", tool_call_id: "c1", name: "ping", content: "pong" },
+      ],
+      tools: [],
+    });
+    const plainAssistant = nonReasonerBodies[0]!.messages.find((m) => m.role === "assistant");
+    assert.equal("reasoning_content" in plainAssistant!, false);
+  });
+
+  it("OpenAIResponsesProvider maps flat tools, input items, reasoning items, cache usage, and redacts API key on error", async () => {
+    const urls: string[] = [];
+    const bodies: Array<Record<string, unknown>> = [];
+    let step = 0;
+
+    const provider = createProvider({
+      apiFormat: "responses",
+      baseUrl: "https://api.openai.com/v1/",
+      model: "gpt-6.2-sol",
+      apiKey: "sk-resp-secret-123",
+      fetchImpl: async (url, init) => {
+        urls.push(String(url));
+        bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        step++;
+        if (step === 1) {
+          return new Response(
+            JSON.stringify({
+              status: "completed",
+              output: [
+                { id: "rs_1", type: "reasoning", summary: [{ type: "summary_text", text: "Check ping tool." }] },
+                { id: "fc_1", type: "function_call", call_id: "call_resp_1", name: "ping", arguments: "{}" },
+              ],
+              usage: { input_tokens: 400, output_tokens: 40, input_tokens_details: { cached_tokens: 0 } },
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            status: "completed",
+            output: [
+              { id: "msg_2", type: "message", role: "assistant", content: [{ type: "output_text", text: "Responses API verified!" }] },
+            ],
+            usage: { input_tokens: 600, output_tokens: 25, input_tokens_details: { cached_tokens: 380 } },
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    assert.ok(provider instanceof OpenAIResponsesProvider);
+
+    const pingTool: ToolDef = { name: "ping", description: "Ping tool", parameters: z.object({}), execute: () => "pong" };
+    const run = await agentLoop({
+      provider,
+      staticSystemPrompt: "STATIC_INSTRUCTIONS",
+      tools: [pingTool],
+      initialPrompt: "Test responses",
+    });
+
+    assert.equal(run.finalText, "Responses API verified!");
+    assert.equal(urls[0], "https://api.openai.com/v1/responses");
+    assert.equal(bodies[0]!.instructions, "STATIC_INSTRUCTIONS");
+    assert.equal("temperature" in bodies[0]!, false);
+    const flatTools = bodies[0]!.tools as Array<Record<string, unknown>>;
+    assert.equal(flatTools[0]!.type, "function");
+    assert.equal(flatTools[0]!.name, "ping");
+
+    // Turn 2 input must preserve reasoning item, function_call, and function_call_output in sequence
+    const turn2Input = bodies[1]!.input as Array<Record<string, unknown>>;
+    assert.equal(turn2Input[1]!.type, "reasoning");
+    assert.equal(turn2Input[1]!.id, "rs_1");
+    assert.equal(turn2Input[2]!.type, "function_call");
+    assert.equal(turn2Input[2]!.call_id, "call_resp_1");
+    assert.equal(turn2Input[3]!.type, "function_call_output");
+    assert.equal(turn2Input[3]!.call_id, "call_resp_1");
+    assert.equal(turn2Input[3]!.output, "pong");
+    assert.equal(run.usage.cachedTokens, 380);
+    assert.equal(run.usage.cacheMissTokens, 620);
+
+    // Error redaction check
+    const errProvider = new OpenAIResponsesProvider({
+      baseUrl: "https://api.openai.com/v1",
+      model: "gpt-6.2-sol",
+      apiKey: "sk-resp-secret-999",
+      fetchImpl: async () => new Response("Rejected key sk-resp-secret-999", { status: 401 }),
+    });
+    await assert.rejects(
+      () => errProvider.complete({ systemPrompt: "S", messages: [], tools: [] }),
+      (err: Error) => {
+        assert.ok(err.message.includes("401"));
+        assert.ok(!err.message.includes("sk-resp-secret-999"));
+        assert.ok(err.message.includes("[REDACTED]"));
+        return true;
+      },
+    );
   });
 });
 

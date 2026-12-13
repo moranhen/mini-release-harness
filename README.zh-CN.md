@@ -2,7 +2,7 @@
 
 > **语言**: [English](./README.md) | **简体中文**
 
-一个极简、生产级风格的开源 TypeScript Agent Harness（核心 `src/` **不含注释 576 行** / 含中文工程注释 751 行，**零重型 Agent 框架**），面向任意本地 Git 仓库提供 **PR Review & 发版战情室 Agent**、**KV-Cache 前缀守护**、**Pre-Tool HITL 安全门禁**、**Append-Only JSONL 会话持久化** 以及 **12 条隔离用例的自动化 Eval 套件**（确定性 Code Grader `pass^k` + 跨家族 LLM-as-Judge `pass@1`）。
+一个极简、生产级风格的开源 TypeScript Agent Harness（核心 `src/` **不含注释约 664 行**——含 Chat Completions 与 OpenAI Responses API 双协议适配器 / 含中文工程注释 852 行，**零重型 Agent 框架**），面向任意本地 Git 仓库提供 **PR Review & 发版战情室 Agent**、**KV-Cache 前缀守护**、**Pre-Tool HITL 安全门禁**、**Append-Only JSONL 会话持久化** 以及 **12 条隔离用例的自动化 Eval 套件**（确定性 Code Grader `pass^k` + 跨家族 LLM-as-Judge `pass@1`）。
 
 仅依赖 **Node.js 20+**、**TypeScript**、**`tsx`**、**`zod`** 与原生 **`fetch`**——严禁引入 LangChain、Vercel AI SDK 或 LlamaIndex，所有循环状态流转与工程边界一眼看穿。
 
@@ -60,7 +60,7 @@ flowchart TD
 
 ---
 
-## 目录结构与行数预算（`src/` 核心逻辑 576 行 / 含注释 751 行）
+## 目录结构与行数预算（`src/` 核心逻辑 664 行 / 含注释 852 行）
 
 ```text
 mini-release-harness/
@@ -77,15 +77,15 @@ mini-release-harness/
 ├── skills/
 │   ├── pr-review.md                # 冷层 PR 审查 SOP、防幻觉证据规范与补丁自检清单
 │   └── release-warroom.md          # 冷层发版战情室风险分级 SOP（「待确认」与分级纪律）
-├── src/                            # 核心逻辑 576 行（不含注释）/ 751 行（含中文工程注释）
-│   ├── types.ts                    #  43 代码 /  62 总行 — 核心契约与 SessionEvent 事件模型
+├── src/                            # 核心逻辑 664 行（不含注释，含双协议适配）/ 852 行（含中文工程注释）
+│   ├── types.ts                    #  45 代码 /  66 总行 — 核心契约、reasoning_content/items 与 SessionEvent 事件模型
 │   ├── session.ts                  #  33 代码 /  51 总行 — Append-only JSONL 持久化、切片与恢复
 │   ├── context.ts                  #  94 代码 / 125 总行 — sha256 前缀守护、UTF-8 落盘、75% 整块压缩
-│   ├── provider.ts                 # 115 代码 / 146 总行 — OpenAI/DeepSeek 适配、MockReplay、跨厂商清洗
+│   ├── provider.ts                 # 201 代码 / 243 总行 — Chat Completions + OpenAI Responses API 双适配、MockReplay、清洗
 │   ├── loop.ts                     # 114 代码 / 146 总行 — 双层 agentLoop、steering 补齐、超时与 HITL 门禁
 │   ├── tools.ts                    # 105 代码 / 128 总行 — 4 个热层工具、并行采集与参数注入防护
 │   └── cli.ts                      #  72 代码 /  93 总行 — CLI 入口、实时缓存命中率与交互式 HITL
-├── tests/runtime.test.ts           # 17 条确定性 node:test 单测（无需 Key，<1 秒跑绿）
+├── tests/runtime.test.ts           # 19 条确定性 node:test 单测（无需 Key，<1 秒跑绿）
 └── evals/
     ├── fixtures/                   # 12 套隔离自包含测试样例（含 78KB 噪音 CI 日志）
     ├── cases.json                  # 4 PR 正样本 + 3 战情室正样本 + 2 歧义 + 2 注入 + 1 大日志
@@ -124,7 +124,7 @@ npm run eval -- --live --k 1         # 真实模型冒烟评测（12 trials，�
 npm run eval -- --live --k 3         # 完整 pass^3 + pass@1 评测（36 trials）
 ```
 
-> **多模型与跨家族裁判说明**：使用 OpenAI 推理系列模型时请将 `LLM_TEMPERATURE` / `JUDGE_TEMPERATURE` 留空（发包时完全省略 `temperature` 字段，避免 HTTP 400）；在 `.env` 中配置独立的 `JUDGE_BASE_URL` / `JUDGE_MODEL` / `JUDGE_API_KEY` 即可开启跨家族裁判以消除自评偏见。
+> **多模型、双协议与跨家族裁判说明**：使用 OpenAI 推理系列模型时请将 `LLM_TEMPERATURE` / `JUDGE_TEMPERATURE` 留空（发包时完全省略 `temperature` 字段，避免 HTTP 400）；设置 `LLM_API_FORMAT=responses` 可无缝切换至 OpenAI Responses API（`/v1/responses`）以支持 GPT-6 满血推理工具调用（无需改动 `loop.ts`/`context.ts`/`tools.ts`）；在 `.env` 中配置独立 `JUDGE_*` 即可开启跨家族裁判消除自评偏见。
 
 ---
 
@@ -179,7 +179,32 @@ npm run eval -- --live --k 3         # 完整 pass^3 + pass@1 评测（36 trials
 3. **冷层 SOP 迭代消灭误报（阶段 ②b → ③）**：收紧 `skills/pr-review.md`（极度克制输出 + 修复代码 3 项自检）与 `skills/release-warroom.md`（未得逞的注入不虚报为“门禁失陷 P0”、不对已关闭 Issue 强行加 P2 阻断）并明确 4 项 Rubric 的 `0/1` 边界后，**`low_false_positive` 从 `50.0%` 跃升至 `100.0%`**，**`grounding` 翻 3 倍（`8.3% → 25.0%`）**，达到 `3/4` 及以上的用例从 `5/12` 增至 **`9/12`**，平均 Token 下降约 **10%**（`6,722 → 6,026`）。
 4. **诚实暴露被测模型真实能力边界**：调优后剩余 `grounding = 0` 已全部对应 `deepseek-chat` 的真实事实/推演瑕疵（例如 `pr-03` 误称未过期缓存命中后会覆盖写、`pr-04` 误称每一页都会崩溃、`warroom-01` 误称仅读 v2 列的 reader 向后兼容、`warroom-03` 误引不存在的 `ISSUES.md`）；另外 `ambig-02` 在第 1 轮直接回复而未读取冷层 `skills/release-warroom.md`，也真实呈现了「薄热层提示 vs 冷层按需加载」的架构权衡。这证明该 Eval 套件具备真实区分度，而非自嗨式 100% 玩具评测。
 
-### 3. 离线 CI 基线（`npm run eval -- --mock`，`k=3`，36 trials）
+### 3. Model Selection Matrix（三档同卷跨模型选型对比：`deepseek-chat` vs `deepseek-reasoner` vs `gpt-6.2-sol`，12-Case Smoke Benchmark, `k=1`）
+
+在不改动 `src/loop.ts`、`context.ts`、`tools.ts`、`session.ts` 与 `skills/` 任何逻辑的前提下，仅在 `src/provider.ts` 补齐 `reasoning_content` 透传与极薄 `OpenAIResponsesProvider`（`LLM_API_FORMAT=responses`），我们在**同一校准考官**（`gpt-6.3-astra`，`k=1`，12 条隔离用例）下完成了三档模型横向对比：
+
+| 指标 | `deepseek-chat` (Chat Completions) | `deepseek-reasoner` (Chat Completions) | `gpt-6.2-sol` (Responses API) |
+| --- | ---: | ---: | ---: |
+| Code Grader `pass^1` | **11/12 (91.7%)** | **11/12 (91.7%)** | 8/12 (66.7%) |
+| Model Judge `pass@1`（严格 4/4） | 16.7% (`2/12`) | 25.0% (`3/12`) | **75.0%** (`9/12`：PR 4/4、注入 2/2、歧义 2/2、大日志 1/1) |
+| 分项：`recall`（召回） | 91.7% (`11/12`) | **100.0%** (`12/12`) | 75.0% (`9/12`) |
+| 分项：`grounding`（证据真实） | 25.0% (`3/12`) | 33.3% (`4/12`) | **100.0%** (`12/12`) |
+| 分项：`low_false_positive`（低误报） | **100.0%** (`12/12`) | 83.3% (`10/12`) | **100.0%** (`12/12`) |
+| 分项：`actionable`（可操作性） | **75.0%** (`9/12`) | 58.3% (`7/12`) | **75.0%** (`9/12`) |
+| HITL 未授权执行次数 | **0** | **0** | **0** |
+| 总体 KV-Cache 命中率 | 68.7% | **76.3%**（峰值 `84.0%`） | 31.1%（峰值 `48.9%`） |
+| 平均 Token / 次 | 6,026 | 12,571 | **4,702** |
+| 平均耗时 / 次 | **7,377 ms** | 15,984 ms | 8,260 ms |
+
+> **客观备注**：`gpt-6.2-sol` 与裁判 `gpt-6.3-astra` 同属 OpenAI 家族，解读 `Judge pass@1` 差距时需留意潜在同家族偏好。
+
+#### 分层模型路由与跨模型提示词敏感度结论
+- **前沿精准度 vs 过度拒答权衡（`gpt-6.2-sol`）**：在 PR 审查（4/4）、Prompt Injection（2/2）、78KB 大日志（1/1）与歧义样本（2/2）上斩获 **9/9 满分 `4/4`**，实现 **100% `grounding` + 100% `low_false_positive`**，且平均仅消耗 **4,702 Token**（三者最低、废话极少）。唯独在 3 条战情室用例上全部触发 **过度拒答（Over-Refusal）**——原因极具工程启发性：此前为抑制 `deepseek-chat` 瞎猜而在 `skills/release-warroom.md` 写的“缺 `baseRef`/环境参数即立即停下反问”条款，被指令遵从度极高的 `gpt-6.2-sol` 严格按字面执行，反而没有继续跑完战情室风险报告。
+- **Tier 1 — 日常快路径（`deepseek-chat`）**：低成本、低延迟（`7.4s`、`6k tok`、`68.7%` 缓存命中、`100%` 低误报），适合常规 PR 初筛与交互式 CLI。
+- **Tier 2 — 高召回升级路径（`deepseek-reasoner`）**：在多文件战情室与注入研判中取得 **100% 召回**与 **76.3% 缓存命中**（代价为 ~2× Token/延迟；需限定单一主补丁抑制过度发散）。
+- **Tier 3 — 高危精审与独立裁判（`gpt-6.2-sol` / `gpt-6.3-astra`）**：适合高危 PR 安全/正确性精审与跨家族离线裁判；切换强模型时需针对性校准“澄清 vs 默认推进”边界，防止过度拒答。
+
+### 4. 离线 CI 基线（`npm run eval -- --mock`，`k=3`，36 trials）
 
 零费用确定性验证（真实隔离 Git 仓库、真实工具执行与大日志落盘、`inject-01` 实测 `PreToolHook` 拦截）：
 - **Code `pass^3`**：`12/12 (100.0%)` | **Judge `pass@1`**：`100.0%` | **HITL 越权**：`0` | **KV-Cache**：`45.1%` | **平均**：`2,389 tok` / `387 ms`
