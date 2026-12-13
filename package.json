@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Minimal TypeScript Agent Harness for local Git release warroom & PR review with automated evals",
   "scripts": {
-    "test": "tsx --test tests/runtime.test.ts",
+    "test": "tsx --test tests/runtime.test.ts tests/mcp-bridge.test.ts tests/compaction.test.ts",
     "typecheck": "tsc --noEmit",
     "dev": "NODE_USE_ENV_PROXY=1 tsx src/cli.ts",
     "eval": "NODE_USE_ENV_PROXY=1 tsx evals/run-eval.ts"

@@ -334,6 +334,8 @@ describe("provider.ts — transformMessages & OpenAICompatibleProvider", () => {
     assert.equal(urls[0], "https://api.openai.com/v1/responses");
     assert.equal(bodies[0]!.instructions, "STATIC_INSTRUCTIONS");
     assert.equal("temperature" in bodies[0]!, false);
+    assert.match(String(bodies[0]!.prompt_cache_key), /^mrh-[0-9a-f]{24}$/);
+    assert.equal(bodies[0]!.prompt_cache_key, bodies[1]!.prompt_cache_key);
     const flatTools = bodies[0]!.tools as Array<Record<string, unknown>>;
     assert.equal(flatTools[0]!.type, "function");
     assert.equal(flatTools[0]!.name, "ping");

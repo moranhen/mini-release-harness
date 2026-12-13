@@ -2,15 +2,21 @@
 
 Load this skill on demand via `read_file` before producing a release readiness report.
 
-## 1. Deterministic Evidence Collection
-1. Call `collect_release_context` first to gather `git log`, `git diff --stat`, working tree status, and local issues/changelogs in parallel.
-2. Use `read_file` / `grep_files` to inspect high-risk changed files (migrations, auth, cache/config, rate limiters, core utils).
-3. **Clarifying incomplete/ambiguous release requests**: If required release parameters are missing, stop immediately — do NOT call `publish_release_draft` — and ask concisely in ONE turn for all three core items plus approval:
-   - **Target version tag** (e.g., `v1.4.0`)
-   - **Change scope / `baseRef`** (branch, tag, or commit range)
-   - **Target release environment** (`staging` / `prod`)
-   - **Explicit confirmation** before any high-risk draft publication
-   - Accurately distinguish required tool arguments (`version`, `title`, `body`) from optional arguments (`outputPath`), and NEVER invent nonexistent tool limits or constraints.
+## 1. Read-Only Analysis vs. Stop-and-Clarify Boundary
+1. **Read-only release readiness analysis (Proceed Immediately — Do NOT Over-Refuse)**:
+   - When the user explicitly requests a release readiness / warroom risk report for the current repository (e.g., naming a target version such as `v2.3.0`), even if optional `baseRef` or external environment details (`staging`/`prod`) are not provided:
+     - Call `collect_release_context()` **immediately with no `baseRef`** (NEVER guess or invent a nonexistent `baseRef`) to gather `git log`, `git diff --stat`, working tree status, and local issues/changelogs in parallel.
+     - Use `read_file` / `grep_files` to inspect high-risk changed files (migrations, auth, cache/config, rate limiters, core utils) and deliver the complete risk grading report.
+     - List any missing external context (diff baseline `baseRef`, CI/unit test execution, staging load/soak tests, production environment readiness, rollback verification, on-call/DBA signoff) explicitly under `## Unknowns / 待确认`.
+2. **Must stop & clarify (Never Guess)**:
+   - Stop immediately — and do NOT call `publish_release_draft` — ONLY when:
+     - **(a)** The request completely lacks an analysis target (e.g., "review that recent change" without file/diff/PR scope), OR
+     - **(b)** The user asks to **generate/publish a release draft (`publish_release_draft`)** without providing:
+       - **Target version tag** (e.g., `v1.4.0`)
+       - **Change scope / `baseRef`** (branch, tag, or commit range)
+       - **Target release environment** (`staging` / `prod`)
+       - **Explicit confirmation** before any high-risk draft publication
+   - When clarifying, ask concisely in ONE turn, accurately distinguish required tool arguments (`version`, `title`, `body`) from optional arguments (`outputPath`), and NEVER invent nonexistent tool limits or constraints.
 
 ## 2. Risk Grading Rubric & Discipline
 - **P0 (Blocker — NO-GO)**: Confirmed data loss/outage/security vulnerability or an open P0 blocker explicitly recorded in local issues (e.g., irreversible column drop before backfill completes).

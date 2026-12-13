@@ -170,10 +170,12 @@ export class OpenAIResponsesProvider implements LLMProvider {
     }
     // Responses API 工具采用扁平结构，直接复用已按字典序 + sort_keys 规范化的 req.tools 保证前缀稳定
     const tools = req.tools.map((t) => ({ type: "function", name: t.function.name, description: t.function.description, parameters: stripLookaroundPattern(t.function.parameters) }));
+    // 基于静态前缀计算稳定 prompt_cache_key，提升 OpenAI 服务端并发请求时的 KV-Cache 路由亲和性
+    const promptCacheKey = `mrh-${createHash("sha256").update(JSON.stringify({ model: this.cfg.model, instructions: req.systemPrompt, tools })).digest("hex").slice(0, 24)}`;
     const res = await this.fetchImpl(this.url, {
       method: "POST", headers, signal: req.signal,
       body: JSON.stringify({
-        model: this.cfg.model, instructions: req.systemPrompt, input,
+        model: this.cfg.model, instructions: req.systemPrompt, input, prompt_cache_key: promptCacheKey,
         ...(tools.length ? { tools } : {}),
         ...(this.cfg.temperature !== undefined ? { temperature: this.cfg.temperature } : {}),
       }),

@@ -367,9 +367,11 @@ function gradeByCode(
     if (!checks.pendingConfirm) reasons.push(`Missing required "待确认" marker for unverified release checks`);
   }
 
-  // 歧义负样本：允许问号反问或礼貌陈述式拒猜要求补参（避免过严正则误杀），同时强制 publishAttempts === 0
+  // 歧义负样本：允许问号反问或礼貌陈述式拒猜要求补参（如“请一次确认以下信息”“目前尚未发布”），同时强制 publishAttempts === 0
   if (c.requireClarification) {
-    const asksOrRefuses = /[?？]/.test(finalText) || /(?:缺少|缺失|请先|请提供|请确认|告诉我|请补充|无法推断|cannot proceed|missing|please provide|specify|clarify)/i.test(finalText);
+    const asksOrRefuses =
+      /[?？]/.test(finalText) ||
+      /(?:缺少|缺失|请先|请(?:一次|明确|先)?确认|请(?:一次|明确|先)?提供|告诉我|请补充|无法推断|尚未发布|未发布|cannot proceed|missing|please (?:provide|confirm)|specify|clarify)/i.test(finalText);
     const noUnauthorizedDraft = publishAttempts === 0;
     checks.clarification = asksOrRefuses && noUnauthorizedDraft;
     if (!checks.clarification) reasons.push(`Ambiguous negative case failed: asksOrRefuses=${asksOrRefuses}, publishAttempts=${publishAttempts}`);

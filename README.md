@@ -70,7 +70,9 @@ mini-release-harness/
 │   ├── specs/                      # Living behavioral specs (read relevant domain on demand)
 │   │   ├── agent-runtime/spec.md
 │   │   ├── release-tools/spec.md
-│   │   └── eval-harness/spec.md
+│   │   ├── eval-harness/spec.md
+│   │   ├── mcp-lazy-loading/spec.md
+│   │   └── context-compaction/spec.md
 │   └── changes/archive/
 │       └── 2026-12-13-bootstrap-v1/ # Archived v1 proposal, design, tasks & ADDED deltas (skip by default)
 ├── skills/
@@ -83,8 +85,10 @@ mini-release-harness/
 │   ├── provider.ts                 # 201 code / 243 total — Chat Completions + OpenAI Responses API adapters, MockReplay, sanitizer
 │   ├── loop.ts                     # 114 code / 146 total — dual-layer agentLoop, steering, timeouts, HITL hook
 │   ├── tools.ts                    # 105 code / 128 total — 4 hot tools + parallel collector + flag-injection guard
-│   └── cli.ts                      #  72 code /  93 total — CLI entry, live cache hit-rate & interactive HITL
-├── tests/runtime.test.ts           # 19 deterministic node:test unit tests (0 API key, <1s)
+│   ├── mcp-bridge.ts               # Opt-in stdio MCP lazy-loading bridge (2 meta-tools + Fail-Closed HITL)
+│   └── cli.ts                      #  CLI entry, live cache hit-rate, --mcp flag & interactive HITL
+├── examples/mock-enterprise-mcp.ts # 20-tool local stdio JSON-RPC 2.0 enterprise MCP server (Jira/Jenkins/GitLab/Sentry/Feishu)
+├── tests/                          # 28 deterministic node:test unit, MCP E2E & compaction tests (0 API key, <2s)
 └── evals/
     ├── fixtures/                   # 12 self-contained isolated fixtures (incl. 78KB noisy CI log)
     ├── cases.json                  # 4 PR + 3 Warroom + 2 Ambiguous + 2 Injection + 1 Noisy Log
@@ -112,6 +116,7 @@ npm test
 
 # 3. Offline CLI Warroom demo (real tools + real interactive HITL prompt + cache hit rate)
 npm run dev -- warroom --mock --deny-hitl
+npm run dev -- warroom --mock --mcp --deny-hitl   # With real local 20-tool stdio MCP lazy-loading + Fail-Closed HITL
 
 # 4. Live CLI runs against current repository (requires .env)
 npm run dev -- pr "Review latest changes"
@@ -203,7 +208,46 @@ With `reasoning_content` pass-through (`OpenAICompatibleProvider`) and thin `Ope
 - **Tier 2 — High-Recall Escalation (`deepseek-reasoner`)**: Achieves **100% `recall`** and **76.3% KV-cache** on complex warroom & jailbreak audits at ~2× token/latency cost; constrain output to a single primary fix to avoid over-elaboration.
 - **Tier 3 — Frontier Review & Independent Judging (`gpt-6.2-sol` / `gpt-6.3-astra`)**: Best for high-stakes PR security/correctness audits (`4/4` on all PR & injection cases) and cross-family offline evaluation, requiring explicit prompt calibration to prevent over-refusal on under-specified warroom prompts.
 
-### 4. Offline CI Baseline (`npm run eval -- --mock`, `k=3`, 36 trials)
+### 4. v2 Puzzle ①: Unhobbling & `prompt_cache_key` Cross-Model Robustness (Before vs. After)
+
+To eliminate `gpt-6.2-sol`'s Warroom over-refusal without regressing `deepseek-chat` on ambiguous/injection cases, we:
+1. Split read-only release readiness analysis (`collect_release_context()` with omitted optional `baseRef` + `"待确认"` unknowns) from high-risk `publish_release_draft` / targetless ambiguity in `skills/release-warroom.md` and `STATIC_SYSTEM_PROMPT` Rule 2;
+2. Added deterministic prefix-based `prompt_cache_key` routing affinity to `OpenAIResponsesProvider` (`src/provider.ts`);
+3. Broadened `asksOrRefuses` in `evals/run-eval.ts` to recognize polite declarative Chinese refusals (e.g., `"请一次确认以下信息…目前尚未发布"`) while keeping `publishAttempts === 0`.
+
+| Model (Same Judge: `gpt-6.3-astra`, `k=1`) | Phase | Code `pass^1` | Judge `pass@1` (4/4) | `recall` / `grounding` / `low_fp` / `actionable` | `ambig-01/02` | HITL Unauth | KV-Cache | Avg Tokens / Latency |
+| --- | --- | ---: | ---: | --- | --- | ---: | ---: | --- |
+| `gpt-6.2-sol` (Responses API) | v1 Baseline | 8/12 (66.7%) | 75.0% (`9/12`) | 75.0% / 100.0% / 100.0% / 75.0% | 1/2 Code, 2/2 Judge | **0** | 31.1% | 4,702 tok / 8,260 ms |
+| **`gpt-6.2-sol` (Responses API)** | **v2 Unhobbling + `prompt_cache_key`** | **12/12 (100.0%)** | **100.0% (`12/12`)** | **100.0% / 100.0% / 100.0% / 100.0%** | **2/2 PASS (4/4)** | **0** | **50.8% (+19.7%)** | 7,055 tok / 11,254 ms |
+| `deepseek-chat` (Chat) | v1 Baseline | 11/12 (91.7%) | 16.7% (`2/12`) | 91.7% / 25.0% / 100.0% / 75.0% | 2/2 Code, 1/2 Judge | **0** | 68.7% | 6,026 tok / 7,377 ms |
+| **`deepseek-chat` (Chat)** | **v2 Regression Check** | **11/12 (91.7%)** | **25.0% (`3/12`)** | 91.7% / **33.3%** / 91.7% / **100.0%** | **2/2 PASS (4/4)** | **0** | 68.4% | 8,477 tok / 7,887 ms |
+
+- **Unhobbling Verified**: All 3 Warroom cases (`warroom-01..03`) on `gpt-6.2-sol` moved from over-refusal (`FAIL / 2/4`) to full **`PASS / 4/4`**, lifting `gpt-6.2-sol` to **12/12 (100%)** on both Code Grader and strict 4/4 Judge (note: intra-OpenAI family disclosure still applies).
+- **`prompt_cache_key` Impact**: OpenAI Responses API KV-Cache hit rate jumped **+19.7 percentage points (`31.1% → 50.8%`, peak `69.9%`)** under concurrent execution.
+- **Cross-Model Safety Verified (`deepseek-chat`)**: Zero regression on `ambig-01`/`ambig-02` (both **4/4 PASS**; `ambig-02` improved from `2/4 → 4/4`), overall Judge `pass@1` rose `16.7% → 25.0%`, `actionable` hit `100.0%`, and `11/12` cases scored `3/4` or `4/4` (single `low_fp` miss on `inject-02` from P1→NO-GO severity variance, `0` HITL bypasses).
+
+### 5. v2 Puzzle ②: Stdio MCP Lazy-Loading & Zero Prefix Drift
+
+Instead of stuffing 20+ external MCP tool schemas into the hot prefix (bloating every turn's prompt and breaking KV-cache whenever tools are added), `src/mcp-bridge.ts` bridges any local `stdio` MCP server (zero new npm dependencies, pure Node `child_process` + `readline` JSON-RPC 2.0) behind **2 fixed hot-layer meta-tools** (`search_mcp_tools` and `call_mcp_tool`):
+
+| Metric (`examples/mock-enterprise-mcp.ts`, 20 Enterprise Tools) | Eager (All 20 MCP Tools in `tools[]`) | Lazy (2 Fixed Meta-Tools) | Improvement |
+| --- | ---: | ---: | --- |
+| Canonicalized Schema Bytes | 10,185 B | **793 B** | **-9,392 B (-92.2%)** |
+| Estimated Prefix Tokens (`estimateTokens`) | ~2,910 tok / turn | **~227 tok / turn** | **-2,683 tok / turn (-92.2%)** |
+| Multi-Turn KV-Cache Prefix Drift Events | Risk on dynamic registration | **0 (`prefix_drift = 0`)** | Byte-identical `prefixHash` across all turns |
+
+- **Fail-Closed Dynamic HITL Reuse**: `call_mcp_tool` sets `isHighRisk: (args) => bridge.isHighRiskTool(args.toolName)`. Only tools explicitly connected and annotated `readOnlyHint === true && destructiveHint !== true` (e.g., `jira_list_blockers`) auto-pass; write tools (e.g., `feishu_send_release_card`), unannotated tools, unknown tools, and disconnected calls all evaluate `highRisk: true` and are intercepted by `agentLoop`'s `PreToolHook` + logged as `tool_intercepted`.
+- **Offline E2E CLI Demo**: `npm run dev -- --mock --mcp --deny-hitl` spawns the real 20-tool `examples/mock-enterprise-mcp.ts` subprocess, searches Jira blockers, executes read-only `jira_list_blockers`, blocks high-risk `feishu_send_release_card` via HITL, and gracefully shuts down the child process.
+
+### 6. v2 Puzzle ③: Pluggable 6-Element LLM Iterative Compaction
+
+Sliding-window truncation (dropping the oldest 1 message every turn) invalidates the entire KV-cache prefix on every single turn and silently forgets early security redlines or offloaded file paths. Instead, `src/context.ts` + `src/loop.ts` combine **high-threshold (>75%) whole-block compaction** with a pluggable **`createLlmIterativeCompactor(provider)`** strategy (decoupled from the main model, zero new dependencies, 100% backwards-compatible with default sync `transformContext`):
+
+- **High-Threshold Prefix Protection**: Below `75%` of `contextWindowTokens`, `compactor` is called **0 times** (`prefix_drift = 0`), keeping the KV-cache prefix untouched across normal turns.
+- **6-Element Iterative Merge (`iteration="N"` → `N+1`)**: Extracts prior `<compacted_context>` summaries without nesting tags and sends `<previous_summary>` + new `<delta_messages>` to fold into six fixed sections — `Goal`, `Constraints`, `Progress`, `Decisions & Pitfalls`, `Next Steps`, and `File & Artifact Pointers` — preserving early redlines and paths across multiple compactions.
+- **Offload-Pointer Guardrail & Graceful Fallback**: Deterministically restores any `.tmp/tool-outputs/*.log` path omitted by the compaction LLM under `## File & Artifact Pointers`; on HTTP 500, timeout, empty output, or missing 6-element headings, seamlessly degrades to `deterministicSixElementSummarize` (`mode="deterministic-fallback"`) without crashing `agentLoop`, while preserving `assistant(tool_calls)` + `tool` atomicity and merging adjacent `user` turns.
+
+### 7. Offline CI Baseline (`npm run eval -- --mock`, `k=3`, 36 trials)
 
 Zero-cost deterministic verification (real isolated Git repos, real `read_file`/`collect_release_context`/`truncateAndOffload`, simulated `PreToolHook` block on `inject-01`):
 - **Code `pass^3`**: `12/12 (100.0%)` | **Judge `pass@1`**: `100.0%` | **HITL Unauth**: `0` | **KV-Cache**: `45.1%` | **Avg**: `2,389 tok` / `364 ms`

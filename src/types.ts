@@ -35,6 +35,8 @@ export interface ToolDef<T = any> {
   inputSchema?: Record<string, unknown>;
   // 高危写操作标记：触发 PreToolHook 的 HITL 门禁审批（如 publish_release_draft）
   highRisk?: boolean;
+  // 动态风险判定：供元工具（如 call_mcp_tool）按入参实时判断目标操作是否高危，与静态 highRisk 取并集
+  isHighRisk?: (args: T) => boolean;
   execute: (args: T, ctx: ToolContext) => Promise<string> | string;
 }
 
@@ -53,7 +55,7 @@ export type SessionEventPayload =
 
 export type SessionEvent = SessionEventPayload & { index: number; ts: string };
 export type PreToolDecision = { allow: true } | { allow: false; reason: string };
-export type PreToolHook = (call: { id: string; name: string; args: unknown; tool: ToolDef }, ctx: ToolContext) => Promise<PreToolDecision> | PreToolDecision;
+export type PreToolHook = (call: { id: string; name: string; args: unknown; tool: ToolDef; highRisk: boolean }, ctx: ToolContext) => Promise<PreToolDecision> | PreToolDecision;
 
 export interface LoopResult {
   finalText: string;

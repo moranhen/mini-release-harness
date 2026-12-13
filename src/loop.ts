@@ -4,7 +4,7 @@
  * - 核心不变量 1：内循环（LLM↔Tool）处理单次目标直至无 tool_calls，外循环（followUp）在单轮收口后承接追加任务，共享 maxTurns 熔断。
  * - 核心不变量 2：任何工具报错/超时/HITL 拒绝均封装为 tool_result 回灌给模型自纠而不崩进程；steering 跳过工具时必须补齐 synthetic tool_result。
  */
-import { buildUserMessageWithMetadata, canonicalizeTools, computePrefixHash, PrefixDriftError, transformContext, truncateAndOffload } from "./context.js";
+import { buildUserMessageWithMetadata, canonicalizeTools, computePrefixHash, PrefixDriftError, transformContextAsync, truncateAndOffload, type CompactionSummarizer } from "./context.js";
 import type { SessionStore } from "./session.js";
 import type { AgentMessage, LLMProvider, LoopResult, PreToolHook, ToolCall, ToolContext, ToolDef, UsageStats } from "./types.js";
 
@@ -21,6 +21,8 @@ export interface AgentLoopOptions {
   contextWindowTokens?: number;
   compactThreshold?: number;
   keepRecentMessages?: number;
+  // 可选异步增量压缩器（如 createLlmIterativeCompactor）；未注入时自动走零成本确定性压缩
+  compactor?: CompactionSummarizer;
   offloadMaxBytes?: number;
   offloadDir?: string;
   cwd?: string;
@@ -54,9 +56,10 @@ async function runTool(call: ToolCall, toolMap: Map<string, ToolDef>, ctx: ToolC
   catch (err) { return `Error: Invalid JSON arguments for "${call.name}": ${(err as Error).message}`; }
   const parsed = tool.parameters.safeParse(raw);
   if (!parsed.success) return `Error: Invalid arguments for "${call.name}": ${parsed.error.message}`;
-  // PreToolHook 安全门禁：在参数通过 Zod 校验后、真正执行副作用前拦截高危工具，被拒时写入 tool_intercepted 审计事件并回灌原因
+  // PreToolHook 安全门禁：在参数通过 Zod 校验后、真正执行副作用前计算静态+动态风险标记并拦截高危工具，被拒时写入 tool_intercepted 审计事件并回灌原因
   if (hook) {
-    const decision = await hook({ id: call.id, name: call.name, args: parsed.data, tool }, ctx);
+    const highRisk = Boolean(tool.highRisk || tool.isHighRisk?.(parsed.data));
+    const decision = await hook({ id: call.id, name: call.name, args: parsed.data, tool, highRisk }, ctx);
     if (!decision.allow) {
       session?.append({ type: "tool_intercepted", toolCallId: call.id, toolName: call.name, reason: decision.reason });
       return `Tool "${call.name}" blocked by PreToolHook: ${decision.reason}`;
@@ -95,8 +98,15 @@ export async function agentLoop(opts: AgentLoopOptions): Promise<LoopResult> {
         if (opts.prefixDriftMode === "warn") console.warn(`[WARN] ${err.message}`); else throw err;
       }
 
-      // 仅在估算 Token 突破 75% 阈值时触发整块 Compaction，并持久化 compaction 检查点供断点重放
-      const comp = transformContext(messages, { systemPrompt: sysPrompt, contextWindowTokens: opts.contextWindowTokens, compactThreshold: opts.compactThreshold, keepRecentMessages: opts.keepRecentMessages });
+      // 仅在估算 Token 突破 75% 阈值时触发整块 Compaction（支持可插拔 6 要素 LLM 增量合并），并持久化 compaction 检查点供断点重放
+      const comp = await transformContextAsync(messages, {
+        systemPrompt: sysPrompt,
+        contextWindowTokens: opts.contextWindowTokens,
+        compactThreshold: opts.compactThreshold,
+        keepRecentMessages: opts.keepRecentMessages,
+        compactor: opts.compactor,
+        signal: opts.signal,
+      });
       if (comp.compacted) {
         messages = comp.messages;
         opts.session?.append({ type: "compaction", droppedCount: comp.droppedCount, estimatedTokensBefore: comp.estimatedTokensBefore, summary: comp.summary, messages });

@@ -8,7 +8,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import type { AgentMessage, ToolDef, WireToolDef } from "./types.js";
+import type { AgentMessage, LLMProvider, ToolDef, WireToolDef } from "./types.js";
 
 // 前缀漂移显式异常：一旦第 2 轮起前缀 sha256 变化即快速暴露，避免线上静默丢失 70%+ 的 KV-Cache 命中率
 export class PrefixDriftError extends Error {
@@ -91,8 +91,53 @@ export function estimateTokens(messages: AgentMessage[], systemPrompt = ""): num
 }
 
 const PATH_RE = /(?:^|[\s(`"'])((?:\.tmp|src|evals|skills|tests|openspec)\/[A-Za-z0-9_./-]+|[A-Za-z0-9_./-]+\.(?:ts|js|md|json|log|txt|ya?ml))/g;
+const FILE_POINTER_RE = /(?:^|[\s(`"':,=])((?:\.tmp|src|evals|skills|tests|openspec|examples)\/[A-Za-z0-9_./-]+|[A-Za-z0-9_./-]+\.(?:ts|js|md|json|log|txt|ya?ml))/g;
+// 专用于捕获 write-time 落盘指针（含相对或绝对路径），以 .log 精确收尾避免吃掉句末标点
+const OFFLOAD_LOG_RE = /(?:^|[\s(`"':,=])([^\s`"':,=()]*\.tmp\/tool-outputs\/[A-Za-z0-9_.-]+\.log)(?=$|[\s)`"',.;:!?])/g;
+const COMPACTED_TAG_RE = /<compacted_context\b([^>]*)>([\s\S]*?)<\/compacted_context>/g;
+const CONSTRAINT_RE = /(?:NEVER|MUST|DO NOT|HITL|FORBIDDEN|禁止|严禁|红线|必须|不允许|绝不|不可)/i;
+const PITFALL_RE = /(?:Error:|blocked by PreToolHook|Timed out|HTTP \d{3}|failed|Skipped due to|拦截|报错|踩坑|避坑|pitfall|decision|决策|workaround|fallback)/i;
+const NEXT_STEP_RE = /(?:next|TODO|verify|inspect|check|read_file|继续|下一步|待确认|待验证|剩余)/i;
 
-// 结构化摘要提取：压缩旧块时显式保留目标、关键结论与文件路径指针，确保模型后续仍可通过 read_file 找回细节
+const SIX_ELEMENT_HEADINGS = [
+  "## Goal",
+  "## Constraints",
+  "## Progress",
+  "## Decisions & Pitfalls",
+  "## Next Steps",
+  "## File & Artifact Pointers",
+] as const;
+
+export interface CompactionInput {
+  droppedMessages: AgentMessage[];
+  previousSummary?: string;
+  iteration: number;
+  signal?: AbortSignal;
+}
+
+export type CompactionSummarizer = (input: CompactionInput) => Promise<string> | string;
+
+export interface TransformContextOptions {
+  systemPrompt?: string;
+  contextWindowTokens?: number;
+  compactThreshold?: number;
+  keepRecentMessages?: number;
+}
+
+export interface TransformContextAsyncOptions extends TransformContextOptions {
+  compactor?: CompactionSummarizer;
+  signal?: AbortSignal;
+}
+
+export interface TransformContextResult {
+  messages: AgentMessage[];
+  compacted: boolean;
+  droppedCount: number;
+  estimatedTokensBefore: number;
+  summary: string;
+}
+
+// 默认零成本结构化摘要（保留同步 transformContext 原有格式，确保 v1 单测与默认行为 100% 兼容）
 function summarizeBlock(messages: AgentMessage[]): string {
   const goal = (messages.find((m) => m.role === "user" && !m.synthetic)?.content ?? "").replace(/<runtime_metadata>[\s\S]*?<\/runtime_metadata>/g, "").trim().slice(0, 300) || "(see recent messages)";
   const findings = messages.filter((m) => m.role === "assistant" && m.content).map((m) => `- ${m.content!.replace(/\s+/g, " ").trim().slice(0, 180)}`).slice(-6);
@@ -101,25 +146,336 @@ function summarizeBlock(messages: AgentMessage[]): string {
   return `<compacted_context dropped_messages="${messages.length}">\n\n## Goal\n${goal}\n\n## Key Conclusions\n${findings.length ? findings.join("\n") : "- No assistant summary yet."}\n\n## File Pointers\n${pointers.size ? [...pointers].slice(0, 15).map((p) => `- ${p}`).join("\n") : "- None"}\n\n</compacted_context>`;
 }
 
-// 75% 高阈值整块压缩：低于阈值原封不动以最大化复用 KV-Cache（严禁每轮滑动窗口删最老 1 条，否则每轮前缀全部失效）；超阈值才一次压缩整块历史
-export function transformContext(
-  messages: AgentMessage[],
-  opts: { systemPrompt?: string; contextWindowTokens?: number; compactThreshold?: number; keepRecentMessages?: number } = {},
-): { messages: AgentMessage[]; compacted: boolean; droppedCount: number; estimatedTokensBefore: number; summary: string } {
+// 解析旧块中已有的 <compacted_context iteration="N"> 摘要，剥离外壳只留新增 deltaMessages，防止多轮连续压缩嵌套标签或丢失合并后的真实用户指令
+function extractPreviousCompaction(droppedMessages: AgentMessage[]): { previousSummary?: string; iteration: number; deltaMessages: AgentMessage[] } {
+  let previousSummary: string | undefined;
+  let prevIteration = 0;
+  const deltaMessages: AgentMessage[] = [];
+  for (const msg of droppedMessages) {
+    if (!msg.content || !msg.content.includes("<compacted_context")) { deltaMessages.push(msg); continue; }
+    let matched = false;
+    const remainder = msg.content.replace(COMPACTED_TAG_RE, (_full, attrs: string, inner: string) => {
+      matched = true;
+      const iterHit = /\biteration="(\d+)"/.exec(attrs);
+      const parsedIter = iterHit?.[1] ? Number.parseInt(iterHit[1], 10) : 1;
+      prevIteration = Math.max(prevIteration, Number.isFinite(parsedIter) && parsedIter > 0 ? parsedIter : 1);
+      previousSummary = inner.trim();
+      return "";
+    }).trim();
+    if (!matched) deltaMessages.push(msg);
+    else if (remainder) deltaMessages.push({ ...msg, synthetic: undefined, content: remainder });
+  }
+  return { previousSummary, iteration: previousSummary !== undefined ? prevIteration + 1 : 1, deltaMessages };
+}
+
+function stripOuterCompactedTags(text: string): string {
+  let out = text.trim();
+  while (/^<compacted_context\b[^>]*>/i.test(out) && /<\/compacted_context>$/i.test(out)) {
+    out = out.replace(/^<compacted_context\b[^>]*>/i, "").replace(/<\/compacted_context>$/i, "").trim();
+  }
+  return out;
+}
+
+function wrapCompactedContext(mode: "llm-iterative" | "deterministic-fallback" | "custom", iteration: number, droppedCount: number, body: string): string {
+  return `<compacted_context mode="${mode}" iteration="${iteration}" dropped_messages="${droppedCount}">\n\n${body.trim()}\n\n</compacted_context>`;
+}
+
+function messageTexts(messages: AgentMessage[], previousSummary?: string): string[] {
+  const texts: string[] = [];
+  if (previousSummary) texts.push(previousSummary);
+  for (const m of messages) {
+    if (m.content) texts.push(m.content);
+    if (m.tool_calls?.length) for (const tc of m.tool_calls) texts.push(tc.arguments);
+  }
+  return texts;
+}
+
+function extractOffloadLogPaths(texts: string[]): string[] {
+  const paths = new Set<string>();
+  for (const t of texts) for (const hit of t.matchAll(OFFLOAD_LOG_RE)) if (hit[1]) paths.add(hit[1]);
+  return [...paths];
+}
+
+function extractFilePointers(texts: string[]): string[] {
+  const paths = new Set<string>();
+  for (const t of texts) {
+    for (const hit of t.matchAll(FILE_POINTER_RE)) {
+      const cleaned = hit[1]?.replace(/[.,;:!?)]+$/, "");
+      if (cleaned && !cleaned.includes("://")) paths.add(cleaned);
+    }
+  }
+  return [...paths];
+}
+
+function dedupePush(target: string[], item: string, limit: number): void {
+  const norm = item.replace(/\s+/g, " ").trim();
+  if (!norm || target.length >= limit) return;
+  const lower = norm.toLowerCase();
+  if (!target.some((x) => x.toLowerCase() === lower)) target.push(norm);
+}
+
+function splitCandidateSegments(text: string): string[] {
+  const stripped = text.replace(/<runtime_metadata>[\s\S]*?<\/runtime_metadata>/g, "");
+  const out: string[] = [];
+  for (const rawLine of stripped.split("\n")) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.length <= 220) { out.push(line); continue; }
+    for (const seg of line.split(/(?<=[。；;!?])\s*|(?<=\.)\s+/)) if (seg.trim()) out.push(seg.trim());
+  }
+  return out;
+}
+
+// 解析上一轮 6 要素 Markdown 区块，供增量压缩在确定性兜底路径下无损继承 Goal/Constraints/Pitfalls/Pointers
+function parseSixElementSections(md?: string): Record<(typeof SIX_ELEMENT_HEADINGS)[number], string[]> {
+  const sections: Record<(typeof SIX_ELEMENT_HEADINGS)[number], string[]> = {
+    "## Goal": [], "## Constraints": [], "## Progress": [],
+    "## Decisions & Pitfalls": [], "## Next Steps": [], "## File & Artifact Pointers": [],
+  };
+  if (!md) return sections;
+  let current: (typeof SIX_ELEMENT_HEADINGS)[number] | undefined;
+  for (const raw of md.split("\n")) {
+    const line = raw.trim();
+    if (!line) continue;
+    const matchedHeading = SIX_ELEMENT_HEADINGS.find((h) => new RegExp(`^${h.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}:?$`, "i").test(line));
+    if (matchedHeading) { current = matchedHeading; continue; }
+    if (line.startsWith("## ")) { current = undefined; continue; }
+    if (!current) continue;
+    const item = line.replace(/^[-*]\s+/, "").trim();
+    if (!item || /^(?:none\.?|none explicitly stated\.?|none recorded\.?|\(see recent messages\))$/i.test(item)) continue;
+    sections[current].push(item);
+  }
+  return sections;
+}
+
+// 确定性 6 要素兜底摘要器：零网络、零外部依赖，既可单独作为低成本策略，也在压缩 LLM 故障/超时/格式缺失时无缝接管
+export function deterministicSixElementSummarize(input: CompactionInput): string {
+  const normalized = input.previousSummary === undefined && input.droppedMessages.some((m) => m.content?.includes("<compacted_context"))
+    ? extractPreviousCompaction(input.droppedMessages)
+    : { previousSummary: input.previousSummary, deltaMessages: input.droppedMessages };
+  const prev = parseSixElementSections(normalized.previousSummary);
+  const delta = normalized.deltaMessages;
+
+  const firstUserGoal = (delta.find((m) => m.role === "user" && !m.synthetic)?.content ?? "")
+    .replace(/<runtime_metadata>[\s\S]*?<\/runtime_metadata>/g, "").replace(/\s+/g, " ").trim().slice(0, 300);
+  const goal = prev["## Goal"].join(" ").trim() || firstUserGoal || "(see recent messages)";
+
+  const constraints: string[] = [];
+  for (const c of prev["## Constraints"]) dedupePush(constraints, c, 12);
+  for (const m of delta) {
+    if (!m.content) continue;
+    for (const seg of splitCandidateSegments(m.content)) {
+      if (CONSTRAINT_RE.test(seg)) dedupePush(constraints, seg.replace(/^[-*•\d.)\s]+/, "").slice(0, 200), 12);
+    }
+  }
+
+  const progress: string[] = [];
+  for (const p of prev["## Progress"]) dedupePush(progress, p, 16);
+  for (const m of delta) {
+    if (m.role !== "assistant") continue;
+    if (m.content?.trim()) dedupePush(progress, m.content.replace(/\s+/g, " ").trim().slice(0, 180), 16);
+    if (m.tool_calls?.length) dedupePush(progress, `Invoked tools: ${m.tool_calls.map((c) => c.name).join(", ")}`, 16);
+  }
+  const boundedProgress = progress.slice(-8);
+
+  const decisions: string[] = [];
+  for (const d of prev["## Decisions & Pitfalls"]) dedupePush(decisions, d, 10);
+  for (const m of delta) {
+    if (!m.content) continue;
+    if (m.role === "tool" && /^(?:Error:|Tool\s+"[^"]+"\s+blocked by PreToolHook:|Skipped due to )/i.test(m.content.trim())) {
+      dedupePush(decisions, `${m.name ? `[${m.name}] ` : ""}${m.content.replace(/\s+/g, " ").trim().slice(0, 200)}`, 10);
+      continue;
+    }
+    for (const seg of splitCandidateSegments(m.content)) {
+      if (PITFALL_RE.test(seg)) dedupePush(decisions, seg.replace(/^[-*•\d.)\s]+/, "").slice(0, 200), 10);
+    }
+  }
+
+  const nextSteps: string[] = [];
+  for (const m of [...delta].reverse()) {
+    if (m.role === "tool" || !m.content) continue;
+    for (const seg of splitCandidateSegments(m.content)) {
+      if (NEXT_STEP_RE.test(seg)) dedupePush(nextSteps, seg.replace(/^[-*•\d.)\s]+/, "").slice(0, 180), 4);
+    }
+    if (nextSteps.length >= 2) break;
+  }
+  if (!nextSteps.length) {
+    const latestUser = [...delta].reverse().find((m) => m.role === "user" && !m.synthetic && m.content?.trim());
+    if (latestUser?.content) {
+      dedupePush(nextSteps, latestUser.content.replace(/<runtime_metadata>[\s\S]*?<\/runtime_metadata>/g, "").replace(/\s+/g, " ").trim().slice(0, 180), 2);
+    } else {
+      for (const ns of prev["## Next Steps"]) dedupePush(nextSteps, ns, 4);
+    }
+  }
+
+  // 落盘日志指针（.tmp/tool-outputs/*.log）优先级最高，绝不因路径数上限被截掉
+  const allTexts = messageTexts(delta, normalized.previousSummary);
+  const pointers: string[] = [];
+  for (const p of extractOffloadLogPaths(allTexts)) dedupePush(pointers, p, 30);
+  for (const p of prev["## File & Artifact Pointers"]) dedupePush(pointers, p, 30);
+  for (const p of extractFilePointers(allTexts)) dedupePush(pointers, p, 30);
+
+  return [
+    `## Goal\n${goal}`,
+    `## Constraints\n${constraints.length ? constraints.map((c) => `- ${c}`).join("\n") : "- None"}`,
+    `## Progress\n${boundedProgress.length ? boundedProgress.map((p) => `- ${p}`).join("\n") : "- No assistant summary yet."}`,
+    `## Decisions & Pitfalls\n${decisions.length ? decisions.map((d) => `- ${d}`).join("\n") : "- None"}`,
+    `## Next Steps\n${nextSteps.length ? nextSteps.map((n) => `- ${n}`).join("\n") : "- Continue from recent messages."}`,
+    `## File & Artifact Pointers\n${pointers.length ? pointers.map((p) => `- ${p}`).join("\n") : "- None"}`,
+  ].join("\n\n");
+}
+
+function hasSixElementSkeleton(body: string): boolean {
+  return SIX_ELEMENT_HEADINGS.every((h) => new RegExp(`^${h.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}:?\\s*$`, "im").test(body));
+}
+
+// 指针防丢确定性护栏：即便压缩 LLM 漏写了 .tmp/tool-outputs/*.log 落盘路径，也自动补齐到 ## File & Artifact Pointers 区块下
+function ensureOffloadPointers(body: string, requiredPaths: string[]): string {
+  const missing = requiredPaths.filter((p) => !body.includes(p));
+  if (!missing.length) return body;
+  const headingRe = /^##\s+File & Artifact Pointers:?\s*$/im;
+  const match = headingRe.exec(body);
+  const appendedLines = missing.map((p) => `- ${p}`).join("\n");
+  if (!match) return `${body.trimEnd()}\n\n## File & Artifact Pointers\n${appendedLines}`;
+  const sectionStart = match.index + match[0].length;
+  const nextHeading = /\n##\s+/.exec(body.slice(sectionStart));
+  const sectionEnd = nextHeading ? sectionStart + nextHeading.index : body.length;
+  const sectionBody = body.slice(sectionStart, sectionEnd).trim();
+  const cleaned = /^-\s*None\.?$/i.test(sectionBody) ? "" : sectionBody;
+  const merged = cleaned ? `${cleaned}\n${appendedLines}` : appendedLines;
+  return `${body.slice(0, sectionStart)}\n${merged}${nextHeading ? `\n${body.slice(sectionEnd)}` : body.slice(sectionEnd)}`;
+}
+
+// 序列化单条增量消息给压缩 LLM：超长内容采用“留头留尾”截断，确保末尾的 [Output truncated ... offloaded to .tmp/tool-outputs/...] 提示不被切掉
+function formatDeltaMessagesForCompactor(messages: AgentMessage[]): string {
+  return messages.map((m, idx) => {
+    const header = `[#${idx + 1} role=${m.role}${m.name ? ` name=${m.name}` : ""}${m.tool_call_id ? ` tool_call_id=${m.tool_call_id}` : ""}]`;
+    const parts: string[] = [];
+    if (m.content) {
+      const c = m.content.length > 2400 ? `${m.content.slice(0, 1500)}\n...[middle omitted]...\n${m.content.slice(-800)}` : m.content;
+      parts.push(c);
+    }
+    if (m.tool_calls?.length) {
+      parts.push(`tool_calls: ${m.tool_calls.map((tc) => `${tc.name}(${tc.arguments.slice(0, 300)})`).join("; ")}`);
+    }
+    return `${header}\n${parts.join("\n") || "(empty)"}`;
+  }).join("\n\n");
+}
+
+const DEFAULT_ITERATIVE_COMPACTION_PROMPT = [
+  "You are a precision context compaction engine performing 6-Element Iterative Merge for an engineering agent.",
+  "Output ONLY the following 6 Markdown H2 sections in exact order (do NOT wrap in <compacted_context> tags):",
+  "## Goal",
+  "## Constraints",
+  "## Progress",
+  "## Decisions & Pitfalls",
+  "## Next Steps",
+  "## File & Artifact Pointers",
+  "",
+  "Rules:",
+  "- If <previous_summary> is provided, perform an INCREMENTAL MERGE rather than restarting from scratch.",
+  "- NEVER drop active Constraints (redlines, NEVER/MUST rules, HITL boundaries), Decisions & Pitfalls (errors, blocked tools, bugs), or File & Artifact Pointers (especially .tmp/tool-outputs/*.log paths).",
+  "- Fold <delta_messages> into Progress, update Next Steps concisely, and keep the summary factual and compact.",
+].join("\n");
+
+// 生产级可插拔 LLM 增量压缩策略工厂：可独立注入低成本模型，带 6 要素骨架校验、落盘指针防丢护栏与故障自动降级
+export function createLlmIterativeCompactor(
+  provider: LLMProvider,
+  opts: { systemPrompt?: string; timeoutMs?: number } = {},
+): CompactionSummarizer {
+  const systemPrompt = opts.systemPrompt ?? DEFAULT_ITERATIVE_COMPACTION_PROMPT;
+  return async (input: CompactionInput): Promise<string> => {
+    const normalized = input.previousSummary === undefined && input.droppedMessages.some((m) => m.content?.includes("<compacted_context"))
+      ? extractPreviousCompaction(input.droppedMessages)
+      : { previousSummary: input.previousSummary, iteration: input.iteration, deltaMessages: input.droppedMessages };
+    const iteration = normalized.iteration;
+    const delta = normalized.deltaMessages;
+    const requiredOffloadPaths = extractOffloadLogPaths(messageTexts(delta, normalized.previousSummary));
+
+    const userPromptParts = [`Compaction Iteration: ${iteration}`];
+    if (normalized.previousSummary) {
+      userPromptParts.push(`<previous_summary>\n${normalized.previousSummary}\n</previous_summary>`);
+    }
+    userPromptParts.push(`<delta_messages>\n${formatDeltaMessagesForCompactor(delta)}\n</delta_messages>`);
+
+    const signal = opts.timeoutMs
+      ? (input.signal ? AbortSignal.any([input.signal, AbortSignal.timeout(opts.timeoutMs)]) : AbortSignal.timeout(opts.timeoutMs))
+      : input.signal;
+
+    try {
+      const res = await provider.complete({
+        systemPrompt,
+        messages: [{ role: "user", content: userPromptParts.join("\n\n") }],
+        tools: [],
+        signal,
+      });
+      const body = stripOuterCompactedTags(res.message.content ?? "");
+      if (!body || !hasSixElementSkeleton(body)) {
+        throw new Error("Compactor LLM output is empty or missing required 6-element headings");
+      }
+      const guarded = ensureOffloadPointers(body, requiredOffloadPaths);
+      return wrapCompactedContext("llm-iterative", iteration, delta.length, guarded);
+    } catch {
+      // 故障优雅降级：压缩模型报错/超时/输出残缺时无缝降级为确定性 6 要素摘要，绝不崩溃主循环
+      const fallbackBody = deterministicSixElementSummarize({
+        droppedMessages: delta,
+        previousSummary: normalized.previousSummary,
+        iteration,
+        signal: input.signal,
+      });
+      return wrapCompactedContext("deterministic-fallback", iteration, delta.length, fallbackBody);
+    }
+  };
+}
+
+// 共享的 75% 高阈值判定与原子切分点计算：保证同步/异步两个入口遵守完全一致的 KV-Cache 与 tool_call 边界保护不变量
+function findCompactionSplit(messages: AgentMessage[], opts: TransformContextOptions): { estimatedTokensBefore: number; split: number } {
   const estimatedTokensBefore = estimateTokens(messages, opts.systemPrompt);
   if (estimatedTokensBefore <= (opts.contextWindowTokens ?? 32_000) * (opts.compactThreshold ?? 0.75) || messages.length <= 1) {
-    return { messages, compacted: false, droppedCount: 0, estimatedTokensBefore, summary: "" };
+    return { estimatedTokensBefore, split: 0 };
   }
   // 边界保护 1：切分点不得落在 role === "tool" 上，否则会拆散 assistant(tool_calls) 与其 tool_result 引发上游 API 400 报错
   let split = Math.max(1, messages.length - (opts.keepRecentMessages ?? 4));
   while (split > 1 && messages[split]?.role === "tool") split--;
   while (split < messages.length && messages[split]?.role === "tool") split++;
-  if (split <= 0 || split >= messages.length) return { messages, compacted: false, droppedCount: 0, estimatedTokensBefore, summary: "" };
+  if (split <= 0 || split >= messages.length) return { estimatedTokensBefore, split: 0 };
+  return { estimatedTokensBefore, split };
+}
 
-  const summary = summarizeBlock(messages.slice(0, split)), tail = messages.slice(split);
-  // 边界保护 2：若保留尾部首条本身是 user 消息，则与摘要合并为单条 user，避免产生连续两条 user 消息触发严格模型 API 校验报错
-  const nextMessages: AgentMessage[] = tail[0]?.role === "user"
+// 边界保护 2：若保留尾部首条本身是 user 消息，则与摘要合并为单条 user，避免产生连续两条 user 消息触发严格模型 API 校验报错
+function mergeCompactedTail(summary: string, tail: AgentMessage[]): AgentMessage[] {
+  return tail[0]?.role === "user"
     ? [{ ...tail[0], synthetic: undefined, content: `${summary}\n\n${tail[0].content ?? ""}` }, ...tail.slice(1)]
     : [{ role: "user", content: summary, synthetic: true }, ...tail];
-  return { messages: nextMessages, compacted: true, droppedCount: split, estimatedTokensBefore, summary };
+}
+
+// 75% 高阈值整块压缩（同步默认版）：低于阈值原封不动以最大化复用 KV-Cache（严禁每轮滑动窗口删最老 1 条，否则每轮前缀全部失效）
+export function transformContext(messages: AgentMessage[], opts: TransformContextOptions = {}): TransformContextResult {
+  const { estimatedTokensBefore, split } = findCompactionSplit(messages, opts);
+  if (split === 0) return { messages, compacted: false, droppedCount: 0, estimatedTokensBefore, summary: "" };
+  const summary = summarizeBlock(messages.slice(0, split));
+  return { messages: mergeCompactedTail(summary, messages.slice(split)), compacted: true, droppedCount: split, estimatedTokensBefore, summary };
+}
+
+// 异步可插拔整块压缩：复用相同的 75% 门禁、tool 原子对边界保护与相邻 user 合并；未注入 compactor 时零成本回退默认 summarizeBlock
+export async function transformContextAsync(messages: AgentMessage[], opts: TransformContextAsyncOptions = {}): Promise<TransformContextResult> {
+  const { estimatedTokensBefore, split } = findCompactionSplit(messages, opts);
+  if (split === 0) return { messages, compacted: false, droppedCount: 0, estimatedTokensBefore, summary: "" };
+  const dropped = messages.slice(0, split);
+  const tail = messages.slice(split);
+
+  if (!opts.compactor) {
+    const summary = summarizeBlock(dropped);
+    return { messages: mergeCompactedTail(summary, tail), compacted: true, droppedCount: split, estimatedTokensBefore, summary };
+  }
+
+  const { previousSummary, iteration, deltaMessages } = extractPreviousCompaction(dropped);
+  // 若待裁区间只剩上一轮纯摘要且无任何新增 delta 消息，跳过无意义二次压缩，避免空转消耗 Token
+  if (!deltaMessages.length) return { messages, compacted: false, droppedCount: 0, estimatedTokensBefore, summary: "" };
+
+  const raw = (await opts.compactor({ droppedMessages: deltaMessages, previousSummary, iteration, signal: opts.signal })).trim();
+  const summary = /^<compacted_context\b[^>]*>[\s\S]*<\/compacted_context>$/i.test(raw)
+    ? raw
+    : wrapCompactedContext(opts.compactor === deterministicSixElementSummarize ? "deterministic-fallback" : "custom", iteration, deltaMessages.length, stripOuterCompactedTags(raw));
+  return { messages: mergeCompactedTail(summary, tail), compacted: true, droppedCount: split, estimatedTokensBefore, summary };
 }

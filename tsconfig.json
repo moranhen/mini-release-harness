@@ -10,6 +10,6 @@
     "noEmit": true,
     "types": ["node"]
   },
-  "include": ["src/**/*.ts", "tests/**/*.ts", "evals/**/*.ts"],
+  "include": ["src/**/*.ts", "tests/**/*.ts", "evals/**/*.ts", "examples/**/*.ts"],
   "exclude": ["evals/fixtures"]
 }
