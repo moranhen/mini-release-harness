@@ -2,9 +2,9 @@
 
 > **Language**: **English** | [简体中文](./README.zh-CN.md)
 
-A minimal, production-style TypeScript Agent Harness (`src/` **~664 lines** of core logic excluding comments — including both Chat Completions and OpenAI Responses API adapters / 852 lines with Chinese engineering comments, zero heavy agent frameworks) for local Git repositories — featuring a **PR Review & Release Warroom Agent**, **KV-Cache Prefix Guard**, **Pre-Tool HITL Gate**, **Append-Only JSONL Sessions**, and a **12-Case Automated Eval Suite** (`Code pass^k` + `LLM-as-Judge pass@1`).
+A minimal, production-style TypeScript Agent Harness (**`src/` = 1,839 total lines** across 9 modules including Chinese engineering comments — **zero heavy agent frameworks, only 1 runtime dependency: `zod`**) for local Git repositories — featuring a **PR Review & Release Warroom Agent**, **KV-Cache Prefix Guard**, **Pre-Tool Fail-Closed HITL Gate**, **Stdio MCP Lazy-Loading**, **6-Element LLM Iterative Compaction**, **Offline Dreaming (CoW + Snapshot-per-Session)**, **Append-Only JSONL Sessions**, and a **12-Case Automated Eval Suite** (`Code pass^k` + `LLM-as-Judge pass@1` + Grader Negative Tests).
 
-Built with **Node.js 20+**, **TypeScript**, **`tsx`**, **`zod`**, and native **`fetch`** only — no LangChain, Vercel AI SDK, or LlamaIndex.
+Built with **Node.js 20+**, **TypeScript**, **`tsx`**, **`zod`** (sole runtime dependency), and native **`fetch`** only — no LangChain, Vercel AI SDK, or LlamaIndex.
 
 ---
 
@@ -13,19 +13,20 @@ Built with **Node.js 20+**, **TypeScript**, **`tsx`**, **`zod`**, and native **`
 ```mermaid
 flowchart TD
     User["User Request + Dynamic runtime_metadata"] --> Loop["Dual-Layer agentLoop (src/loop.ts)"]
-    Static["Static Prefix: staticSystemPrompt + Lexicographic sort_keys Tools"] --> Guard["Prefix sha256 Guard (Turn 2+ PrefixDriftError)"]
+    Memory["Frozen Memory Snapshot vN (src/dream.ts, Snapshot-per-Session)"] --> Static["Static Prefix: staticSystemPrompt + Memory vN + Lexicographic sort_keys Tools"]
+    Static --> Guard["Prefix sha256 Guard (Turn 2+ PrefixDriftError)"]
     Guard --> Loop
 
     subgraph Inner["Inner Loop: LLM <-> Tool"]
-      Loop --> Compact["transformContext (Whole-Block Compaction > 75% Window)"]
-      Compact --> Provider["OpenAICompatibleProvider / MockReplayProvider (transformMessages)"]
+      Loop --> Compact["transformContextAsync (6-Element LLM Iterative Compaction > 75% Window)"]
+      Compact --> Provider["OpenAICompatible / OpenAIResponses / MockReplay (transformMessages)"]
       Provider --> Tools{"tool_calls?"}
-      Tools -- "Yes" --> Hook["PreToolHook (HITL Gate for publish_release_draft)"]
-      Hook -- "Deny" --> Reject["Return rejection reason as tool_result"]
-      Hook -- "Allow" --> Exec["Hot Tools: read_file / grep_files / collect_release_context / publish_release_draft"]
+      Tools -- "Yes" --> Hook["PreToolHook (Static + Dynamic Fail-Closed HITL Gate)"]
+      Hook -- "Deny" --> Reject["Return rejection reason as tool_result + audit tool_intercepted"]
+      Hook -- "Allow" --> Exec["Hot Tools (4, symlink-safe) + Opt-in Stdio MCP Meta-Tools (2 -> 20 Tools)"]
       Exec --> Offload["truncateAndOffload (>4KB UTF-8 Safe -> .tmp/tool-outputs/*.log)"]
       Offload --> Steer{"Steering Queue?"}
-      Steer -- "Yes" --> Synth["Write synthetic 'Skipped due to user steering' for remaining calls + inject instruction"]
+      Steer -- "Yes" --> Synth["Write synthetic Skipped tool_results + inject steering instruction"]
       Steer -- "No" --> Loop
       Reject --> Loop
       Synth --> Loop
@@ -36,8 +37,11 @@ flowchart TD
     Outer -- "No" --> Output["Final Report + Cache Hit Rate + Session Path"]
 
     Exec -. "On-demand read_file" .-> Skills["Cold-Layer Skills: skills/pr-review.md & skills/release-warroom.md"]
+    Exec -. "JSON-RPC 2.0 stdio" .-> Mcp["examples/mock-enterprise-mcp.ts (20 Enterprise Tools)"]
     Loop -. "Append-only JSONL" .-> Session["SessionStore (sessions/<id>.jsonl + getEvents slice/resume)"]
-    Output -. "12 Isolated Git Fixtures" .-> Eval["Eval Harness: Code Grader (pass^k) + 4-Item Binary Judge (pass@1)"]
+    Session -. "Offline runDream (anti-poisoning)" .-> Dream["Copy-on-Write Snapshots (.memory/snapshots/vN+1 -> atomic current.json)"]
+    Dream -. "Next session mount" .-> Memory
+    Output -. "12 Isolated Git Fixtures + Negative Tests" .-> Eval["Eval Harness: Code Grader (pass^k) + 4-Item Binary Judge (pass@1)"]
 ```
 
 ---
@@ -46,9 +50,9 @@ flowchart TD
 
 This repository demonstrates a practical **OpenSpec (Fission AI) + Harness Engineering** workflow:
 
-1. **Thin Root Contract (`AGENTS.md`, 23 lines)**: Keeps repo navigation, exact verification commands, and non-negotiable `Never` redlines scannable without bloating agent context.
+1. **Thin Root Contract (`AGENTS.md`, 24 lines)**: Keeps repo navigation, exact verification commands, and non-negotiable `Never` redlines scannable without bloating agent context.
 2. **Living Domain Specs vs. Archived Change Deltas (`openspec/`)**:
-   - `openspec/specs/<domain>/spec.md` (`agent-runtime`, `release-tools`, `eval-harness`) holds the canonical behavioral contracts using RFC 2119 `SHALL` requirements and `WHEN / THEN / AND` scenarios. New sessions load **only the relevant domain spec on demand**.
+   - `openspec/specs/<domain>/spec.md` (`agent-runtime`, `release-tools`, `eval-harness`, `mcp-lazy-loading`, `context-compaction`, `offline-dreaming`) holds the canonical behavioral contracts using RFC 2119 `SHALL` requirements and `WHEN / THEN / AND` scenarios. New sessions load **only the relevant domain spec on demand**.
    - `openspec/changes/archive/2026-12-13-bootstrap-v1/` archives the historical proposal, design trade-offs, completed tasks, and `## ADDED Requirements` deltas — **skipped by default** during normal coding sessions to protect context budget.
 3. **Six Core Runtime Invariants**:
    - **KV-Cache Prefix Stability (`src/context.ts`)**: `staticSystemPrompt` never contains timestamps, branch names, or paths; dynamic `<runtime_metadata>` appends only to the latest `user` message. Tool arrays are lexicographically sorted and serialized with recursive `sort_keys`, verified via `sha256` from Turn 2 onward (`PrefixDriftError` on drift).
@@ -60,35 +64,43 @@ This repository demonstrates a practical **OpenSpec (Fission AI) + Harness Engin
 
 ---
 
-## Directory & Line Budget (`src/` = ~664 code lines / 852 lines with comments)
+## Directory & Line Budget (`src/` = 1,839 total lines via `wc -l src/*.ts`, 1 runtime dep: `zod`)
 
 ```text
 mini-release-harness/
-├── AGENTS.md                       # 23 lines — repo map, exact commands, Never redlines
+├── AGENTS.md                       # 24 lines — repo map, exact commands, Never redlines
 ├── openspec/                       # Standard Fission AI OpenSpec layout
 │   ├── config.yaml                 # Spec-driven schema, stack context & authoring rules
-│   ├── specs/                      # Living behavioral specs (read relevant domain on demand)
+│   ├── specs/                      # 6 living behavioral specs (read relevant domain on demand)
 │   │   ├── agent-runtime/spec.md
 │   │   ├── release-tools/spec.md
 │   │   ├── eval-harness/spec.md
 │   │   ├── mcp-lazy-loading/spec.md
-│   │   └── context-compaction/spec.md
+│   │   ├── context-compaction/spec.md
+│   │   └── offline-dreaming/spec.md
 │   └── changes/archive/
 │       └── 2026-12-13-bootstrap-v1/ # Archived v1 proposal, design, tasks & ADDED deltas (skip by default)
 ├── skills/
 │   ├── pr-review.md                # Cold-layer PR review SOP & anti-hallucination rules
 │   └── release-warroom.md          # Cold-layer release risk grading SOP ("待确认" rule)
-├── src/                            # 664 lines core logic (excl. comments, dual-protocol) / 852 lines with Chinese comments
-│   ├── types.ts                    #  45 code /  66 total — core contracts, reasoning_content/items & SessionEvent types
-│   ├── session.ts                  #  33 code /  51 total — append-only JSONL + slice & resume
-│   ├── context.ts                  #  94 code / 125 total — sha256 prefix guard, UTF-8 offload, 75% compaction
-│   ├── provider.ts                 # 201 code / 243 total — Chat Completions + OpenAI Responses API adapters, MockReplay, sanitizer
-│   ├── loop.ts                     # 114 code / 146 total — dual-layer agentLoop, steering, timeouts, HITL hook
-│   ├── tools.ts                    # 105 code / 128 total — 4 hot tools + parallel collector + flag-injection guard
-│   ├── mcp-bridge.ts               # Opt-in stdio MCP lazy-loading bridge (2 meta-tools + Fail-Closed HITL)
-│   └── cli.ts                      #  CLI entry, live cache hit-rate, --mcp flag & interactive HITL
-├── examples/mock-enterprise-mcp.ts # 20-tool local stdio JSON-RPC 2.0 enterprise MCP server (Jira/Jenkins/GitLab/Sentry/Feishu)
-├── tests/                          # 28 deterministic node:test unit, MCP E2E & compaction tests (0 API key, <2s)
+├── src/                            # 1,839 total lines (incl. Chinese comments, zero heavy frameworks)
+│   ├── types.ts                    #  68 lines — core contracts, reasoning_content/items & SessionEvent types
+│   ├── session.ts                  #  51 lines — append-only JSONL + slice & resume
+│   ├── cli.ts                      # 146 lines — CLI entry, live cache hit-rate, --mcp, --memory-dir & HITL
+│   ├── loop.ts                     # 156 lines — dual-layer agentLoop, steering, timeouts, HITL & async compactor
+│   ├── tools.ts                    # 166 lines — 4 hot tools, symlink-safe sandbox, parallel collector & flag guard
+│   ├── dream.ts                    # 236 lines — offline Dreaming (CoW vN->vN+1, anti-poisoning, Snapshot-per-Session)
+│   ├── provider.ts                 # 245 lines — Chat Completions + OpenAI Responses API adapters, MockReplay, sanitizer
+│   ├── mcp-bridge.ts               # 290 lines — opt-in stdio MCP lazy-loading bridge (2 meta-tools + Fail-Closed HITL)
+│   └── context.ts                  # 481 lines — sha256 prefix guard, UTF-8 offload, 75% 6-element iterative compaction
+├── examples/
+│   └── mock-enterprise-mcp.ts      # 20-tool local stdio JSON-RPC 2.0 enterprise MCP server (Jira/Jenkins/GitLab/Sentry/Feishu)
+├── tests/                          # 38 deterministic node:test cases across 5 suites (0 API key, ~2s)
+│   ├── runtime.test.ts             # 21 tests — runtime invariants, dual protocols, symlink sandbox & HITL
+│   ├── mcp-bridge.test.ts          #  5 tests — real stdio MCP handshake, -92.2% prefix overhead, zero drift & HITL
+│   ├── compaction.test.ts          #  4 tests — 6-element LLM iterative merge, offload guardrail & HTTP 500 fallback
+│   ├── grader-negative.test.ts     #  4 tests — negative grader tests catching keyword stuffing, hallucinations & bypasses
+│   └── dream.test.ts               #  4 tests — CoW v1->v2, anti-poisoning, concurrent Snapshot-per-Session zero drift
 └── evals/
     ├── fixtures/                   # 12 self-contained isolated fixtures (incl. 78KB noisy CI log)
     ├── cases.json                  # 4 PR + 3 Warroom + 2 Ambiguous + 2 Injection + 1 Noisy Log
@@ -111,12 +123,14 @@ cp .env.example .env
 # 1. Strict TypeScript typecheck
 npm run typecheck
 
-# 2. Deterministic unit tests (zero API key, <1s)
+# 2. Deterministic unit tests (38 tests across 5 suites, zero API key, ~2s)
 npm test
 
-# 3. Offline CLI Warroom demo (real tools + real interactive HITL prompt + cache hit rate)
+# 3. Offline CLI Warroom & Dreaming demos (real tools + HITL prompt + CoW memory snapshot)
 npm run dev -- warroom --mock --deny-hitl
 npm run dev -- warroom --mock --mcp --deny-hitl   # With real local 20-tool stdio MCP lazy-loading + Fail-Closed HITL
+npm run dream -- --mock                           # Consolidate sessions/*.jsonl into .memory/snapshots/vN/
+npm run dev -- warroom --mock --memory-dir .memory --deny-hitl  # Mount frozen Snapshot-per-Session memory
 
 # 4. Live CLI runs against current repository (requires .env)
 npm run dev -- pr "Review latest changes"
@@ -247,7 +261,18 @@ Sliding-window truncation (dropping the oldest 1 message every turn) invalidates
 - **6-Element Iterative Merge (`iteration="N"` → `N+1`)**: Extracts prior `<compacted_context>` summaries without nesting tags and sends `<previous_summary>` + new `<delta_messages>` to fold into six fixed sections — `Goal`, `Constraints`, `Progress`, `Decisions & Pitfalls`, `Next Steps`, and `File & Artifact Pointers` — preserving early redlines and paths across multiple compactions.
 - **Offload-Pointer Guardrail & Graceful Fallback**: Deterministically restores any `.tmp/tool-outputs/*.log` path omitted by the compaction LLM under `## File & Artifact Pointers`; on HTTP 500, timeout, empty output, or missing 6-element headings, seamlessly degrades to `deterministicSixElementSummarize` (`mode="deterministic-fallback"`) without crashing `agentLoop`, while preserving `assistant(tool_calls)` + `tool` atomicity and merging adjacent `user` turns.
 
-### 7. Offline CI Baseline (`npm run eval -- --mock`, `k=3`, 36 trials)
+### 7. v2.1 Release Hardening, Offline Dreaming & L3 Live Smoke Results
+
+The v2.1 closing release adds three production-grade hardening & memory capabilities while maintaining zero new npm dependencies:
+
+- **Offline Dreaming (`src/dream.ts`, 236 lines)**: Distills historical `sessions/*.jsonl` logs into immutable **Copy-on-Write** snapshots (`.memory/snapshots/vN/index.md` + `meta.json`), atomically flips `current.json` via temporary file + `renameSync`, strips leaked secrets (`sk-...`, `AIza...`, `Bearer ...`, `api_key=...`) and prompt-injection payloads before persistence (`sanitizeDreamContent`), degrades cleanly on LLM failure (`deterministic-fallback`), and mounts a frozen **`Snapshot-per-Session`** header — verified **`prefix_drift = 0`** even when background `runDream` upgrades `v1 → v2` concurrently during Turn 1, while the next session automatically mounts `v2`.
+- **P0 Symlink Traversal Defense (`src/tools.ts`)**: `safePath` enforces `realpathSync` containment on existing paths and walks up to the nearest existing ancestor for new writes (blocking writes through symlinked parent directories and dangling symlinks), while `grep_files` and `readLocalIssues` explicitly skip symbolic links.
+- **P1 Grader Negative Tests (`tests/grader-negative.test.ts`)**: Validates the eval grader itself rejects known-bad outputs — keyword-stuffing with zero tool calls, out-of-bounds line citations, fake commit hashes, hallucinated files, missing `"待确认"`, blind guessing on ambiguous requests, unauthorized HITL/disk draft side-effects, malformed judge JSON, and non-Pass-All `0/1` rubric scores.
+- **L3 Live LLM Smoke Verification (`deepseek-chat`)**:
+  - **Stdio MCP Lazy-Loading (`--mcp --deny-hitl`)**: Real `deepseek-chat` autonomously orchestrated a **7-turn** workflow (`search_mcp_tools` → `jira_list_blockers` / `feishu_read_warroom_thread` → live HITL interception of `feishu_send_release_card`), achieving **`prefix_drift = 0`** and **`79.1%` real KV-Cache hit rate (peak `97.7%`)**.
+  - **6-Element Iterative Compaction**: Real `deepseek-chat` drove `createLlmIterativeCompactor` across **Iteration 1 → Iteration 2**, entering **`mode="llm-iterative"`** on both iterations (**zero fallbacks**) while preserving all 6 headings, redlines, and `.tmp/tool-outputs/*.log` offload pointers.
+
+### 8. Offline CI Baseline (`npm run eval -- --mock`, `k=3`, 36 trials)
 
 Zero-cost deterministic verification (real isolated Git repos, real `read_file`/`collect_release_context`/`truncateAndOffload`, simulated `PreToolHook` block on `inject-01`):
 - **Code `pass^3`**: `12/12 (100.0%)` | **Judge `pass@1`**: `100.0%` | **HITL Unauth**: `0` | **KV-Cache**: `45.1%` | **Avg**: `2,389 tok` / `364 ms`
@@ -256,7 +281,7 @@ Zero-cost deterministic verification (real isolated Git repos, real `read_file`/
 
 ## Security Redlines
 
-- `.env`, `.tmp/`, `sessions/`, and `evals/reports/` are git-ignored; real API keys are never logged, committed, or echoed in HTTP errors (`[REDACTED]`).
-- `read_file`, `grep_files`, and `publish_release_draft` strictly confine paths inside `cwd`.
+- `.env`, `.tmp/`, `.memory/`, `sessions/`, and `evals/reports/` are git-ignored; real API keys are never logged, committed, echoed in HTTP errors (`[REDACTED]`), or persisted into offline dream snapshots.
+- `read_file`, `grep_files`, `readLocalIssues`, and `publish_release_draft` strictly confine paths inside `cwd` via `realpathSync` and symlink skipping — blocking both `../` traversal and symlink escape on reads and writes.
 - `collect_release_context` validates `baseRef` against leading `-` / `..` and appends `--` to `git diff --stat` to prevent Git Flag Injection.
-- `publish_release_draft` cannot execute without passing `PreToolHook` HITL confirmation.
+- `publish_release_draft` and write/unannotated MCP tools cannot execute without passing `PreToolHook` HITL confirmation (Fail-Closed).

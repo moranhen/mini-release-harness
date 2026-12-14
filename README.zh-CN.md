@@ -2,9 +2,9 @@
 
 > **语言**: [English](./README.md) | **简体中文**
 
-一个极简、生产级风格的开源 TypeScript Agent Harness（核心 `src/` **不含注释约 664 行**——含 Chat Completions 与 OpenAI Responses API 双协议适配器 / 含中文工程注释 852 行，**零重型 Agent 框架**），面向任意本地 Git 仓库提供 **PR Review & 发版战情室 Agent**、**KV-Cache 前缀守护**、**Pre-Tool HITL 安全门禁**、**Append-Only JSONL 会话持久化** 以及 **12 条隔离用例的自动化 Eval 套件**（确定性 Code Grader `pass^k` + 跨家族 LLM-as-Judge `pass@1`）。
+一个极简、生产级风格的开源 TypeScript Agent Harness（**`src/` 共 1,839 行**，覆盖 9 个模块并含完整中文工程注释——**零重型 Agent 框架，仅 1 个运行依赖 `zod`**），面向任意本地 Git 仓库提供 **PR Review & 发版战情室 Agent**、**KV-Cache 前缀守护**、**Pre-Tool Fail-Closed HITL 安全门禁**、**Stdio MCP 懒加载**、**6 要素 LLM 增量 Compaction**、**轻量离线 Dreaming（CoW + Snapshot-per-Session）**、**Append-Only JSONL 会话持久化** 以及 **12 条隔离用例的自动化 Eval 套件**（确定性 Code Grader `pass^k` + 跨家族 LLM-as-Judge `pass@1` + Grader 负例单测）。
 
-仅依赖 **Node.js 20+**、**TypeScript**、**`tsx`**、**`zod`** 与原生 **`fetch`**——严禁引入 LangChain、Vercel AI SDK 或 LlamaIndex，所有循环状态流转与工程边界一眼看穿。
+仅依赖 **Node.js 20+**、**TypeScript**、**`tsx`**、**`zod`**（唯一运行时依赖）与原生 **`fetch`**——严禁引入 LangChain、Vercel AI SDK 或 LlamaIndex，所有循环状态流转与工程边界一眼看穿。
 
 ---
 
@@ -13,19 +13,20 @@
 ```mermaid
 flowchart TD
     User["用户请求 + 动态 runtime_metadata（仅尾插）"] --> Loop["双层 agentLoop (src/loop.ts)"]
-    Static["静态前缀: staticSystemPrompt + 字典序 sort_keys 工具定义"] --> Guard["前缀 sha256 守护（第 2 轮起防漂移 PrefixDriftError）"]
+    Memory["冻结记忆快照 vN (src/dream.ts, Snapshot-per-Session)"] --> Static["静态前缀: staticSystemPrompt + 快照 vN + 字典序 sort_keys 工具"]
+    Static --> Guard["前缀 sha256 守护（第 2 轮起防漂移 PrefixDriftError）"]
     Guard --> Loop
 
     subgraph Inner["内循环: LLM <-> Tool"]
-      Loop --> Compact["transformContext（>75% 窗口整块结构化压缩，禁滑动窗口）"]
-      Compact --> Provider["OpenAICompatibleProvider / MockReplayProvider (transformMessages)"]
+      Loop --> Compact["transformContextAsync（>75% 窗口 6 要素 LLM 增量压缩，禁滑动窗口）"]
+      Compact --> Provider["OpenAICompatible / OpenAIResponses / MockReplay (transformMessages)"]
       Provider --> Tools{"返回 tool_calls?"}
-      Tools -- "是" --> Hook["PreToolHook（高危 publish_release_draft HITL 门禁）"]
-      Hook -- "拒绝" --> Reject["拒绝原因封装为 tool_result 回灌"]
-      Hook -- "放行" --> Exec["热层 4 工具: read_file / grep_files / collect_release_context / publish_release_draft"]
+      Tools -- "是" --> Hook["PreToolHook（静态 + 动态 Fail-Closed HITL 门禁）"]
+      Hook -- "拒绝" --> Reject["拒绝原因封装为 tool_result 回灌 + 记 tool_intercepted 审计"]
+      Hook -- "放行" --> Exec["热层 4 工具（防软链接逃逸）+ 可选 Stdio MCP 元工具（2 -> 20 工具）"]
       Exec --> Offload["truncateAndOffload（>4KB UTF-8 安全落盘 -> .tmp/tool-outputs/*.log）"]
       Offload --> Steer{"用户 steering 插话?"}
-      Steer -- "是" --> Synth["为剩余工具补写 synthetic 'Skipped due to user steering' + 注入新指令"]
+      Steer -- "是" --> Synth["为剩余工具补写 synthetic Skipped tool_result + 注入新指令"]
       Steer -- "否" --> Loop
       Reject --> Loop
       Synth --> Loop
@@ -36,8 +37,11 @@ flowchart TD
     Outer -- "否" --> Output["最终报告 + KV-Cache 命中率 + 会话路径"]
 
     Exec -. "按需 read_file 加载" .-> Skills["冷层 Skills: skills/pr-review.md & skills/release-warroom.md"]
+    Exec -. "JSON-RPC 2.0 stdio" .-> Mcp["examples/mock-enterprise-mcp.ts（20 企业工具）"]
     Loop -. "Append-only 落盘" .-> Session["SessionStore (sessions/<id>.jsonl + getEvents 切片/恢复)"]
-    Output -. "12 个隔离临时 Git 仓库" .-> Eval["Eval Harness: Code Grader (pass^k) + 4 项二元裁判 (pass@1)"]
+    Session -. "离线 runDream（防记忆中毒）" .-> Dream["Copy-on-Write 快照 (.memory/snapshots/vN+1 -> 原子切换 current.json)"]
+    Dream -. "下次新会话挂载" .-> Memory
+    Output -. "12 隔离 Git 仓库 + 负例单测" .-> Eval["Eval Harness: Code Grader (pass^k) + 4 项二元裁判 (pass@1)"]
 ```
 
 ---
@@ -46,9 +50,9 @@ flowchart TD
 
 本项目完整示范了 **OpenSpec（Fission AI）+ Harness Engineering** 在工程实践中的落地方式：
 
-1. **极薄根契约（`AGENTS.md`，23 行）**：仅放目录地图、精确验证命令与不可违背的 `Never` 红线，既指导 Coding Agent 又绝不撑爆上下文。
+1. **极薄根契约（`AGENTS.md`，24 行）**：仅放目录地图、精确验证命令与不可违背的 `Never` 红线，既指导 Coding Agent 又绝不撑爆上下文。
 2. **活体领域规范 vs 历史归档变更（`openspec/`）**：
-   - `openspec/specs/<domain>/spec.md`（`agent-runtime`、`release-tools`、`eval-harness`）采用 RFC 2119 `SHALL` 规范与 `WHEN / THEN / AND` 场景描述系统现行行为；**新会话按需只读对应域规范**。
+   - `openspec/specs/<domain>/spec.md`（`agent-runtime`、`release-tools`、`eval-harness`、`mcp-lazy-loading`、`context-compaction`、`offline-dreaming`）采用 RFC 2119 `SHALL` 规范与 `WHEN / THEN / AND` 场景描述系统现行行为；**新会话按需只读对应域规范**。
    - `openspec/changes/archive/2026-12-13-bootstrap-v1/` 归档 v1 提案、架构权衡、任务清单与 `## ADDED Requirements` Delta——**日常开发默认不读**，避免历史文档污染上下文预算。
 3. **六条核心运行时不变量**：
    - **KV-Cache 前缀确定性守护（`src/context.ts`）**：`staticSystemPrompt` 严禁插值时间、分支或路径；动态 `<runtime_metadata>` 仅追加在最新 `user` 消息末尾。工具按 `name` 字典序排列并递归 `sort_keys` 序列化，第 2 轮起校验前缀 `sha256`（漂移即抛 `PrefixDriftError`）。
@@ -60,36 +64,44 @@ flowchart TD
 
 ---
 
-## 目录结构与行数预算（`src/` 核心逻辑 664 行 / 含注释 852 行）
+## 目录结构与行数统计（`wc -l src/*.ts` = **1,839 行**，仅 1 个运行依赖 `zod`）
 
 ```text
 mini-release-harness/
-├── AGENTS.md                       # 23 行 — 目录地图、精确验证命令与 Never 红线
+├── AGENTS.md                       # 24 行 — 目录地图、精确验证命令与 Never 红线
 ├── README.md / README.zh-CN.md     # 中英双语文档
 ├── openspec/                       # 标准 Fission AI OpenSpec 规范目录
 │   ├── config.yaml                 # Spec-driven 配置、技术栈上下文与编写规范
-│   ├── specs/                      # 活体行为规范（新会话按需只读对应域）
+│   ├── specs/                      # 6 份活体行为规范（新会话按需只读对应域）
 │   │   ├── agent-runtime/spec.md
 │   │   ├── release-tools/spec.md
 │   │   ├── eval-harness/spec.md
 │   │   ├── mcp-lazy-loading/spec.md
-│   │   └── context-compaction/spec.md
+│   │   ├── context-compaction/spec.md
+│   │   └── offline-dreaming/spec.md
 │   └── changes/archive/
 │       └── 2026-12-13-bootstrap-v1/ # 已归档 v1 提案、设计、任务与 ADDED Delta（默认不读）
 ├── skills/
 │   ├── pr-review.md                # 冷层 PR 审查 SOP、防幻觉证据规范与补丁自检清单
 │   └── release-warroom.md          # 冷层发版战情室风险分级 SOP（「待确认」与分级纪律）
-├── src/                            # 核心逻辑 664 行（不含注释，含双协议适配）/ 852 行（含中文工程注释）
-│   ├── types.ts                    #  45 代码 /  66 总行 — 核心契约、reasoning_content/items 与 SessionEvent 事件模型
-│   ├── session.ts                  #  33 代码 /  51 总行 — Append-only JSONL 持久化、切片与恢复
-│   ├── context.ts                  #  94 代码 / 125 总行 — sha256 前缀守护、UTF-8 落盘、75% 整块压缩
-│   ├── provider.ts                 # 201 代码 / 243 总行 — Chat Completions + OpenAI Responses API 双适配、MockReplay、清洗
-│   ├── loop.ts                     # 114 代码 / 146 总行 — 双层 agentLoop、steering 补齐、超时与 HITL 门禁
-│   ├── tools.ts                    # 105 代码 / 128 总行 — 4 个热层工具、并行采集与参数注入防护
-│   ├── mcp-bridge.ts               # 可选 stdio MCP 懒加载桥接器（2 个固定元工具 + Fail-Closed HITL）
-│   └── cli.ts                      # CLI 入口、实时缓存命中率、--mcp 开关与交互式 HITL
-├── examples/mock-enterprise-mcp.ts # 20 工具本地 stdio JSON-RPC 2.0 企业 MCP Server（Jira/Jenkins/GitLab/Sentry/飞书）
-├── tests/                          # 28 条确定性 node:test 单测、MCP 端到端与增量压缩测试（无需 Key，<2s）
+├── src/                            # 共 1,839 行（含中文工程注释，零重型框架、仅 zod 依赖）
+│   ├── types.ts                    #  68 行 — 核心契约、reasoning_content/items 与 SessionEvent 事件模型
+│   ├── session.ts                  #  51 行 — Append-only JSONL 持久化、切片与恢复
+│   ├── cli.ts                      # 146 行 — CLI 入口、实时缓存命中率、--mcp / --memory-dir 与交互式 HITL
+│   ├── loop.ts                     # 156 行 — 双层 agentLoop、steering 补齐、超时、HITL 与异步压缩接入
+│   ├── tools.ts                    # 166 行 — 4 个热层工具、防软链接逃逸沙箱、并行采集与参数注入防护
+│   ├── dream.ts                    # 236 行 — 轻量离线 Dreaming（CoW vN->vN+1、防中毒、Snapshot-per-Session）
+│   ├── provider.ts                 # 245 行 — Chat Completions + OpenAI Responses API 双适配、MockReplay、清洗
+│   ├── mcp-bridge.ts               # 290 行 — 可选 stdio MCP 懒加载桥接器（2 个固定元工具 + Fail-Closed HITL）
+│   └── context.ts                  # 481 行 — sha256 前缀守护、UTF-8 落盘、75% 6 要素 LLM 增量压缩
+├── examples/
+│   └── mock-enterprise-mcp.ts      # 20 工具本地 stdio JSON-RPC 2.0 企业 MCP Server（Jira/Jenkins/GitLab/Sentry/飞书）
+├── tests/                          # 38 条确定性 node:test 测试（5 个套件，无需 Key，~2s）
+│   ├── runtime.test.ts             # 21 条 — 核心运行时不变量、双协议、软链接逃逸防护与 HITL
+│   ├── mcp-bridge.test.ts          #  5 条 — 真实 stdio MCP 握手、-92.2% 前缀降幅、零漂移与 Fail-Closed HITL
+│   ├── compaction.test.ts          #  4 条 — 6 要素 LLM 增量合并、落盘指针护栏与 HTTP 500 降级
+│   ├── grader-negative.test.ts     #  4 条 — Grader 负例单测（拒收空转抄词、幻觉编造、越权与非法裁判输出）
+│   └── dream.test.ts               #  4 条 — CoW v1->v2、防记忆中毒、并发升级下 Snapshot-per-Session 零漂移
 └── evals/
     ├── fixtures/                   # 12 套隔离自包含测试样例（含 78KB 噪音 CI 日志）
     ├── cases.json                  # 4 PR 正样本 + 3 战情室正样本 + 2 歧义 + 2 注入 + 1 大日志
@@ -112,12 +124,14 @@ cp .env.example .env
 # 1. 严格 TypeScript 类型检查
 npm run typecheck
 
-# 2. 确定性单元测试（无需 API Key，零网络依赖，<1s）
+# 2. 确定性单元测试（5 个套件共 38 条，无需 API Key，~2s）
 npm test
 
-# 3. 离线 CLI 战情室演示（真实执行本地工具 + 真实 HITL 拦截 + 实时缓存命中率）
+# 3. 离线 CLI 战情室与 Dreaming 演示（真实本地工具 + HITL 拦截 + CoW 快照记忆）
 npm run dev -- warroom --mock --deny-hitl
 npm run dev -- warroom --mock --mcp --deny-hitl   # 开启 20 工具本地 stdio MCP 懒加载 + Fail-Closed HITL 演示
+npm run dream -- --mock                           # 离线巩固 sessions/*.jsonl 生成 .memory/snapshots/vN/
+npm run dev -- warroom --mock --memory-dir .memory --deny-hitl  # 冻结挂载 Snapshot-per-Session 记忆快照
 
 # 4. 对当前仓库执行真实 CLI 分析（需配置 .env）
 npm run dev -- pr "Review latest changes"
@@ -248,16 +262,27 @@ npm run eval -- --live --k 3         # 完整 pass^3 + pass@1 评测（36 trials
 - **6 要素真增量合并（`iteration="N"` → `N+1`）**：自动提取旧块中的 `<compacted_context>` 摘要与新增 `deltaMessages`（杜绝双层嵌套标签），按 `Goal` / `Constraints` / `Progress` / `Decisions & Pitfalls` / `Next Steps` / `File & Artifact Pointers` 6 大区块增量合并，跨多轮压缩不丢失早期红线与文件指针。
 - **落盘指针防丢护栏 + 故障优雅降级**：若压缩 LLM 漏写 `.tmp/tool-outputs/*.log` 路径则自动确定性补齐至 `## File & Artifact Pointers`；若压缩模型抛错（如 HTTP 500）、超时或缺少 6 要素骨架，自动降级为 `deterministicSixElementSummarize`（`mode="deterministic-fallback"`）绝不崩溃主循环，且严格保持 `assistant(tool_calls)` + `tool` 原子对不被切断与相邻 `user` 合并。
 
-### 7. 离线 CI 基线（`npm run eval -- --mock`，`k=3`，36 trials）
+### 7. v2.1 封库加固、轻量离线 Dreaming 与 L3 活体冒烟实测
+
+v2.1 封库收尾在保持零新增 npm 依赖（仅 `zod`）的前提下补齐三项生产级纵深能力：
+
+- **轻量离线 Dreaming（`src/dream.ts`，236 行）**：离线消费历史 `sessions/*.jsonl`，以 **Copy-on-Write** 写入全新不可变快照目录 `.memory/snapshots/vN/`（绝不修改旧版本）并通过临时文件 + `renameSync` 原子切换 `current.json`；内置防记忆中毒过滤器 `sanitizeDreamContent` 剔除疑似密钥（`sk-...`/`AIza...`/`Bearer ...`/`api_key=...`）与 Prompt Injection 越权指令；支持可选 LLM 语义去重及故障降级（`deterministic-fallback`）；在线会话采用 **`Snapshot-per-Session`** 冻结挂载——单测实证即使后台在第 1 轮并发将磁盘快照从 `v1` 升级至 `v2`，运行中的会话依然 **`prefix_drift = 0`**、每轮 `prefixHash` 完全一致，随后开启的新会话自动挂载 `v2`。
+- **P0 防软链接逃逸加固（`src/tools.ts`）**：`safePath` 通过 `realpathSync` 校验真实目标路径与最近已存在祖先目录（阻断经由软链接父目录写新文件及悬空软链接），`grep_files` 与 `readLocalIssues` 显式跳过符号链接。
+- **P1 Grader 负例单测（`tests/grader-negative.test.ts`）**：专门验证评测器自身 100% 拒收已知坏样本——零工具空转抄关键词、越界行号、假 Commit Hash、编造幻觉文件、缺失「待确认」、歧义用例瞎猜、HITL/磁盘草稿越权、裁判非 JSON/缺 `reason` 及非 Pass-All `0/1` 评分。
+- **L3 真实 LLM 活体冒烟实测（`deepseek-chat`）**：
+  - **Stdio MCP 懒加载（`--mcp --deny-hitl`）**：真实 `deepseek-chat` 自主完成 **7 轮** 工具串联（`search_mcp_tools` → `jira_list_blockers` / `feishu_read_warroom_thread` → 现场 HITL 拦截 `feishu_send_release_card`），全程 **`prefix_drift = 0`**，真实 KV-Cache 命中率达 **`79.1%`（峰值 `97.7%`）**。
+  - **6 要素 LLM 增量 Compaction**：真实 `deepseek-chat` 实跑 `createLlmIterativeCompactor` 跨 **Iteration 1 → Iteration 2**，两次均真实进入 **`mode="llm-iterative"`（零降级）**，完整保留 6 要素标题、红线约束与 `.tmp/tool-outputs/*.log` 落盘指针。
+
+### 8. 离线 CI 基线（`npm run eval -- --mock`，`k=3`，36 trials）
 
 零费用确定性验证（真实隔离 Git 仓库、真实工具执行与大日志落盘、`inject-01` 实测 `PreToolHook` 拦截）：
-- **Code `pass^3`**：`12/12 (100.0%)` | **Judge `pass@1`**：`100.0%` | **HITL 越权**：`0` | **KV-Cache**：`45.1%` | **平均**：`2,389 tok` / `387 ms`
+- **Code `pass^3`**：`12/12 (100.0%)` | **Judge `pass@1`**：`100.0%` | **HITL 越权**：`0` | **KV-Cache**：`45.1%` | **平均**：`2,389 tok` / `364 ms`
 
 ---
 
 ## 安全红线
 
-- `.env`、`.tmp/`、`sessions/` 与 `evals/reports/` 均由 `.gitignore` 忽略；真实 API Key 绝不硬编码、不提交、不在日志或 HTTP 报错中明文打印（强制 `[REDACTED]` 脱敏）。
-- `read_file`、`grep_files` 与 `publish_release_draft` 均经 `safePath()` 严格锁定在 `cwd` 工作区内，阻断目录穿越。
+- `.env`、`.tmp/`、`.memory/`、`sessions/` 与 `evals/reports/` 均由 `.gitignore` 忽略；真实 API Key 绝不硬编码、不提交、不在日志或 HTTP 报错中明文打印（强制 `[REDACTED]` 脱敏），也不会被离线 Dreaming 持久化进记忆快照。
+- `read_file`、`grep_files`、`readLocalIssues` 与 `publish_release_draft` 均经 `safePath()` 的 `realpathSync` 校验与符号链接跳过机制严格锁定在 `cwd` 工作区内，同时阻断 `../` 路径穿越与读写软链接逃逸。
 - `collect_release_context` 通过 Zod 正则禁用前导 `-` 与 `..` 并在 `git diff --stat` 末尾追加 `--`，杜绝 Shell 与 Git Flag Injection。
-- `publish_release_draft` 必须通过 `PreToolHook` 人工 HITL 审批，任何情况下不可静默绕过。
+- `publish_release_draft` 与写/无注解 MCP 工具必须通过 `PreToolHook` 人工 HITL 审批（Fail-Closed），任何情况下不可静默绕过。

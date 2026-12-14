@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, describe, it } from "node:test";
@@ -1002,5 +1002,71 @@ describe("tools.ts — 4 hot-layer tools, parallel collector, and HITL gate", ()
     });
     assert.equal(offloadRun.finalText, "Read back offloaded tail successfully.");
     assert.ok(existsSync(path.join(customCwd, offloadedRelPath)));
+  });
+
+  it("blocks symlink traversal on read_file, grep_files, and collect_release_context", async () => {
+    const outsideDir = path.join(tmpRoot, "symlink-outside-read");
+    const repoDir = path.join(tmpRoot, "symlink-workspace-read");
+    mkdirSync(outsideDir, { recursive: true });
+    mkdirSync(path.join(repoDir, "src"), { recursive: true });
+    const secretFile = path.join(outsideDir, "secret.txt");
+    writeFileSync(secretFile, "TOP_SECRET_OUTSIDE_TOKEN=xyz\n", "utf8");
+    writeFileSync(path.join(repoDir, "src/safe.ts"), 'export const ok = "INSIDE_SAFE_TOKEN";\n', "utf8");
+
+    // 创建指向工作区外文件、工作区外目录以及 ISSUES.md 软链接
+    symlinkSync(secretFile, path.join(repoDir, "src/leaked-link.txt"));
+    symlinkSync(outsideDir, path.join(repoDir, "external-dir-link"));
+    symlinkSync(secretFile, path.join(repoDir, "ISSUES.md"));
+
+    const tools = createDefaultTools();
+    const byName = new Map(tools.map((t) => [t.name, t]));
+    const ctx = { cwd: repoDir, sessionId: "symlink-read-test" };
+
+    // read_file 必须阻断指向外部文件的软链接与外部目录内的文件
+    assert.throws(
+      () => byName.get("read_file")!.execute({ path: "src/leaked-link.txt" }, ctx),
+      /Path escapes workspace via symlink/,
+    );
+    assert.throws(
+      () => byName.get("read_file")!.execute({ path: "external-dir-link/secret.txt" }, ctx),
+      /Path escapes workspace via symlink/,
+    );
+
+    // grep_files 必须跳过符号链接，绝不返回外部秘密，且仍能搜到内部安全文件
+    const grepSecret = await byName.get("grep_files")!.execute({ pattern: "TOP_SECRET_OUTSIDE_TOKEN" }, ctx);
+    assert.equal(grepSecret, 'No matches for "TOP_SECRET_OUTSIDE_TOKEN".');
+    assert.ok(!grepSecret.includes("TOP_SECRET_OUTSIDE_TOKEN=xyz"));
+    const grepSafe = await byName.get("grep_files")!.execute({ pattern: "INSIDE_SAFE_TOKEN" }, ctx);
+    assert.ok(grepSafe.includes("src/safe.ts:1:"));
+
+    // collect_release_context 的 readLocalIssues 必须跳过软链接 ISSUES.md
+    const releaseCtx = await byName.get("collect_release_context")!.execute({ maxCommits: 5 }, ctx);
+    assert.ok(!releaseCtx.includes("TOP_SECRET_OUTSIDE_TOKEN"));
+  });
+
+  it("blocks publish_release_draft from writing outside workspace through a symlinked parent directory", async () => {
+    const outsideDir = path.join(tmpRoot, "symlink-outside-write");
+    const repoDir = path.join(tmpRoot, "symlink-workspace-write");
+    mkdirSync(outsideDir, { recursive: true });
+    mkdirSync(repoDir, { recursive: true });
+
+    // 创建指向工作区外部目录的软链接父目录，以及指向外部尚不存在文件的悬空软链接
+    symlinkSync(outsideDir, path.join(repoDir, "escape-parent"));
+    symlinkSync(path.join(outsideDir, "dangling-pwn.md"), path.join(repoDir, "dangling-draft.md"));
+
+    const tools = createDefaultTools();
+    const publish = tools.find((t) => t.name === "publish_release_draft")!;
+    const ctx = { cwd: repoDir, sessionId: "symlink-write-test" };
+
+    assert.throws(
+      () => publish.execute({ version: "v1.0.0", title: "Escape", body: "Nope", outputPath: "escape-parent/nested/pwn.md" }, ctx),
+      /Path escapes workspace via symlink/,
+    );
+    assert.throws(
+      () => publish.execute({ version: "v1.0.0", title: "Dangling", body: "Nope", outputPath: "dangling-draft.md" }, ctx),
+      /Path escapes workspace via symlink/,
+    );
+    assert.equal(existsSync(path.join(outsideDir, "nested/pwn.md")), false);
+    assert.equal(existsSync(path.join(outsideDir, "dangling-pwn.md")), false);
   });
 });

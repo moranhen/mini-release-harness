@@ -8,6 +8,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
+import { composeSystemPromptWithMemory, loadFrozenMemorySnapshot } from "./dream.js";
 import { agentLoop } from "./loop.js";
 import { createMcpMetaTools, measureMcpPrefixOverhead, StdioMcpBridge } from "./mcp-bridge.js";
 import { createProvider, makeUsage, MockReplayProvider, parseOptionalTemp } from "./provider.js";
@@ -75,11 +76,11 @@ function createDemoProvider(mode: "pr" | "warroom", useMcp: boolean): LLMProvide
 
 async function main() {
   const args = process.argv.slice(2);
-  let mode: "pr" | "warroom" = "warroom", cwd = process.cwd(), sessionId = "", useMock = false, useMcp = false, hitl: "prompt" | "deny" | "approve" = "prompt";
+  let mode: "pr" | "warroom" = "warroom", cwd = process.cwd(), sessionId = "", memoryDir = "", useMock = false, useMcp = false, hitl: "prompt" | "deny" | "approve" = "prompt";
   const promptParts: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
-    if (a === "pr" || a === "warroom") mode = a; else if (a === "--mock") useMock = true; else if (a === "--mcp") useMcp = true; else if (a === "--deny-hitl") hitl = "deny"; else if (a === "--approve-hitl") hitl = "approve"; else if (a === "--cwd" && args[i + 1]) cwd = args[++i]!; else if (a === "--session" && args[i + 1]) sessionId = args[++i]!; else promptParts.push(a);
+    if (a === "pr" || a === "warroom") mode = a; else if (a === "--mock") useMock = true; else if (a === "--mcp") useMcp = true; else if (a === "--deny-hitl") hitl = "deny"; else if (a === "--approve-hitl") hitl = "approve"; else if (a === "--cwd" && args[i + 1]) cwd = args[++i]!; else if (a === "--session" && args[i + 1]) sessionId = args[++i]!; else if (a === "--memory-dir" && args[i + 1]) memoryDir = args[++i]!; else promptParts.push(a);
   }
 
   const prompt = promptParts.join(" ").trim() || (mode === "pr"
@@ -118,9 +119,14 @@ async function main() {
       console.log(`[mcp] Connected stdio server (${mcpTools.length} tools behind ${metaTools.length} meta-tools | prefix ${ov.eagerTokens} -> ${ov.lazyTokens} tok, -${ov.reductionPct}%)`);
     }
 
+    // Snapshot-per-Session：仅当显式传入 --memory-dir 时，在会话启动时一次性冻结挂载当前快照，整个会话期间零前缀漂移
+    const frozenSnapshot = memoryDir ? loadFrozenMemorySnapshot(memoryDir) : undefined;
+    const systemPrompt = composeSystemPromptWithMemory(STATIC_SYSTEM_PROMPT, frozenSnapshot);
+    if (frozenSnapshot) console.log(`[memory] Mounted frozen snapshot ${frozenSnapshot.versionTag} (${frozenSnapshot.indexPath})`);
+
     const session = new SessionStore(sessionId || `${mode}-${Date.now()}`);
     const result = await agentLoop({
-      provider, staticSystemPrompt: STATIC_SYSTEM_PROMPT, tools, initialPrompt: prompt, cwd, session, preToolHook,
+      provider, staticSystemPrompt: systemPrompt, tools, initialPrompt: prompt, cwd, session, preToolHook,
       // 动态上下文只通过回调挂到最新 user 消息尾部，严禁污染 STATIC_SYSTEM_PROMPT
       runtimeMetadata: () => ({ mode, branch: currentBranch(cwd), cwd, timestamp: new Date().toISOString() }),
       onTurn: ({ turn, usage, prefixHash }) => {

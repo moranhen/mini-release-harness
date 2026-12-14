@@ -9,6 +9,7 @@ dist/
 
 # Runtime artifacts & eval reports
 .tmp/
+.memory/
 sessions/
 evals/reports/
 *.log
