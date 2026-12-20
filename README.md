@@ -285,3 +285,12 @@ Zero-cost deterministic verification (real isolated Git repos, real `read_file`/
 - `read_file`, `grep_files`, `readLocalIssues`, and `publish_release_draft` strictly confine paths inside `cwd` via `realpathSync` and symlink skipping — blocking both `../` traversal and symlink escape on reads and writes.
 - `collect_release_context` validates `baseRef` against leading `-` / `..` and appends `--` to `git diff --stat` to prevent Git Flag Injection.
 - `publish_release_draft` and write/unannotated MCP tools cannot execute without passing `PreToolHook` HITL confirmation (Fail-Closed).
+
+---
+
+## Roadmap (v2.2 / v3)
+
+- [ ] **Dual-Watermark Pre-emptive Compaction (60% / 75%)**: Trigger a non-blocking background 6-element summary draft (with `AbortSignal`) at 60% context budget while keeping the active message prefix untouched (`prefix_drift = 0`), then atomically swap on reaching 75% (mirroring the CoW snapshot model in `src/dream.ts`).
+- [ ] **Phase-Aware Dual-Brain Routing (Cheap Probe → Strong Arbiter)**: Reuse vendor-neutral `messages` and `transformMessages()` to run early tool-loop evidence collection on a fast low-cost model (maximizing KV-Cache reuse), then one-way escalate only the final Go/No-Go grounding verdict (or pre-HITL check) to a frontier reasoning model — avoiding ping-pong cache thrashing while cutting reasoning cost.
+- [ ] **Async Remote HITL with Steering Injection**: Persist and suspend execution (PostgreSQL / Temporal-style durable checkpoint) when `PreToolHook` intercepts a high-risk write tool, deliver an interactive approval card (e.g., Feishu / Slack), and inject any revision feedback directly into the resumed loop via the existing `Steering` queue.
+- [ ] **Multi-Repo Contract Guard & Dreaming Poison Alerts**: Extend `collect_release_context` to parallel-collect diffs across multiple coupled repositories (e.g., shared C++ SDK + Android + iOS) to catch cross-repo contract drift, and emit security alerts whenever offline Dreaming records `filteredUnsafeCount > 0`.

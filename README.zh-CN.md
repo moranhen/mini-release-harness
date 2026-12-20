@@ -286,3 +286,12 @@ v2.1 封库收尾在保持零新增 npm 依赖（仅 `zod`）的前提下补齐�
 - `read_file`、`grep_files`、`readLocalIssues` 与 `publish_release_draft` 均经 `safePath()` 的 `realpathSync` 校验与符号链接跳过机制严格锁定在 `cwd` 工作区内，同时阻断 `../` 路径穿越与读写软链接逃逸。
 - `collect_release_context` 通过 Zod 正则禁用前导 `-` 与 `..` 并在 `git diff --stat` 末尾追加 `--`，杜绝 Shell 与 Git Flag Injection。
 - `publish_release_draft` 与写/无注解 MCP 工具必须通过 `PreToolHook` 人工 HITL 审批（Fail-Closed），任何情况下不可静默绕过。
+
+---
+
+## 后续演进规划（Roadmap）
+
+- [ ] **双水位预热后台压缩（60% 预热 + 75% 原子切换）**：上下文占用达 60% 水位时，在后台非阻塞启动 6 要素摘要预生成（支持 `AbortSignal` 取消），期间保持活跃消息前缀零扰动（`prefix_drift = 0`）；达到 75% 水位时原子切换生效（沿用 `src/dream.ts` 的 CoW 快照切换模型）。
+- [ ] **阶段感知双脑路由（便宜模型取证 → 强模型终审）**：复用厂商无关的 `messages` 与 `transformMessages()`，前期工具循环与证据采集由低成本快模型承担（最大化 KV-Cache 复用），仅在最终 Go/No-Go 结论裁决（或高危 HITL 前校验）时单向升级至前沿推理模型——避免来回切模型击穿缓存的同时显著压降推理成本。
+- [ ] **异步远程 HITL 与审批意见直注 Steering**：当 `PreToolHook` 拦截高危写工具时，将运行状态持久化挂起（PostgreSQL / Temporal 风格持久化检查点）并推送交互式审批卡片（如飞书 / Slack），审批人填写的修改意见在恢复循环时直接经现有 `Steering` 队列注入。
+- [ ] **多仓契约守卫与离线防投毒告警**：扩展 `collect_release_context` 支持跨关联多仓（如共享 C++ SDK + Android + iOS）并行采集 Diff 以捕获跨仓接口契约漂移；当离线 Dreaming 触发 `filteredUnsafeCount > 0` 时主动发出安全投毒告警。
