@@ -111,7 +111,7 @@ export async function agentLoop(opts: AgentLoopOptions): Promise<LoopResult> {
 
   // 若从已有会话恢复，沿用首轮记录的 baselineHash，跨重启依然能捕获前缀漂移
   let baselineHash = opts.session?.getBaselinePrefixHash(), lastHash = baselineHash ?? "", turns = 0;
-  let lastFailureKey = "", consecutiveFailures = 0;
+  let lastFailureKey: string | null = null, consecutiveFailures = 0;
   let stopReason: LoopResult["stopReason"] = "completed";
   const usage: UsageStats = { promptTokens: 0, completionTokens: 0, totalTokens: 0, cachedTokens: 0, cacheMissTokens: 0 };
 
@@ -168,7 +168,7 @@ export async function agentLoop(opts: AgentLoopOptions): Promise<LoopResult> {
         pushMsg({ role: "tool", tool_call_id: call.id, name: call.name, content: offloaded.text });
         if (opts.signal?.aborted) { stopReason = "aborted"; continue; }
         if (toolRes.ok) {
-          lastFailureKey = "";
+          lastFailureKey = null;
           consecutiveFailures = 0;
         } else if (maxConsecutiveToolFailures > 0) {
           const canonicalArgs = canonicalizeToolArgs(call.arguments);
@@ -210,8 +210,12 @@ export async function agentLoop(opts: AgentLoopOptions): Promise<LoopResult> {
         break outer;
       }
       if (stopReason === "aborted") break outer;
-      // 必须在补齐所有 tool_result 之后再注入新的 user steering 指令，保证严格消息角色时序
-      if (steering) pushMsg(buildUserMessageWithMetadata(steering, getMeta()));
+      // 必须在补齐所有 tool_result 之后再注入新的 user steering 指令，保证严格消息角色时序，并重置旧任务的失败连续计数
+      if (steering) {
+        lastFailureKey = null;
+        consecutiveFailures = 0;
+        pushMsg(buildUserMessageWithMetadata(steering, getMeta()));
+      }
     }
 
     // 区分“正好在 maxTurns 轮给出最终答案（completed）”与“耗尽轮数仍卡在工具调用中（max_turns）”
@@ -221,6 +225,8 @@ export async function agentLoop(opts: AgentLoopOptions): Promise<LoopResult> {
     const followUp = (await opts.dequeueFollowUp?.())?.trim();
     if (!followUp) break;
     if (turns >= maxTurns) { stopReason = "max_turns"; break; }
+    lastFailureKey = null;
+    consecutiveFailures = 0;
     pushMsg(buildUserMessageWithMetadata(followUp, getMeta()));
   }
 
