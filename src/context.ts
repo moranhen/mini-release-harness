@@ -53,7 +53,8 @@ export function buildUserMessageWithMetadata(text: string, metadata?: Record<str
 }
 
 // UTF-8 字节安全截断：多字节字符（中文 3B / Emoji 4B）的续字节高位恒为 10xxxxxx（0x80），切到续字节时向前回退至字符首字节边界，彻底避免尾部出现 \uFFFD 乱码
-function sliceUtf8Bytes(text: string, maxBytes: number): string {
+export function sliceUtf8Bytes(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
   const buf = Buffer.from(text, "utf8");
   if (buf.length <= maxBytes) return text;
   let end = maxBytes;

@@ -13,7 +13,7 @@ import { agentLoop } from "./loop.js";
 import { createMcpMetaTools, measureMcpPrefixOverhead, StdioMcpBridge } from "./mcp-bridge.js";
 import { createProvider, makeUsage, MockReplayProvider, parseOptionalTemp } from "./provider.js";
 import { SessionStore } from "./session.js";
-import { createDefaultTools, STATIC_SYSTEM_PROMPT } from "./tools.js";
+import { composeSystemPromptWithAgentsGuide, createDefaultTools, loadWorkspaceAgentsGuide, STATIC_SYSTEM_PROMPT } from "./tools.js";
 import type { LLMProvider, PreToolHook } from "./types.js";
 
 // 利用 Node 20.12+ 原生 loadEnvFile 加载本地 .env，零 dotenv 依赖且全程不打印敏感变量
@@ -119,9 +119,14 @@ async function main() {
       console.log(`[mcp] Connected stdio server (${mcpTools.length} tools behind ${metaTools.length} meta-tools | prefix ${ov.eagerTokens} -> ${ov.lazyTokens} tok, -${ov.reductionPct}%)`);
     }
 
-    // Snapshot-per-Session：仅当显式传入 --memory-dir 时，在会话启动时一次性冻结挂载当前快照，整个会话期间零前缀漂移
+    // Snapshot-per-Session：Turn 0 一次性冻结挂载工作区 AGENTS.md（若存在）与可选 --memory-dir 快照，整个会话期间零前缀漂移
+    const frozenAgentsGuide = loadWorkspaceAgentsGuide(cwd);
     const frozenSnapshot = memoryDir ? loadFrozenMemorySnapshot(memoryDir) : undefined;
-    const systemPrompt = composeSystemPromptWithMemory(STATIC_SYSTEM_PROMPT, frozenSnapshot);
+    const systemPrompt = composeSystemPromptWithMemory(
+      composeSystemPromptWithAgentsGuide(STATIC_SYSTEM_PROMPT, frozenAgentsGuide),
+      frozenSnapshot,
+    );
+    if (frozenAgentsGuide) console.log(`[agents-md] Mounted frozen AGENTS.md (${Buffer.byteLength(frozenAgentsGuide, "utf8")} bytes)`);
     if (frozenSnapshot) console.log(`[memory] Mounted frozen snapshot ${frozenSnapshot.versionTag} (${frozenSnapshot.indexPath})`);
 
     const session = new SessionStore(sessionId || `${mode}-${Date.now()}`);

@@ -9,6 +9,7 @@ import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync
 import path from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
+import { sliceUtf8Bytes } from "./context.js";
 import type { ToolDef } from "./types.js";
 
 const execFileAsync = promisify(execFile);
@@ -32,7 +33,7 @@ function hasEntry(p: string): boolean {
 }
 
 // 工作区路径沙箱：先做词法前缀检查，再用 realpathSync 校验真实路径/最近已存在祖先目录，彻底阻断 "../../" 与软链接逃逸（含软链接父目录写新文件与悬空软链接）
-function safePath(cwd: string, target: string): string {
+export function safePath(cwd: string, target: string): string {
   const root = path.resolve(cwd), abs = path.resolve(root, target);
   if (abs !== root && !abs.startsWith(root + path.sep)) throw new Error(`Path escapes workspace: ${target}`);
   const realRoot = realpathSync(root);
@@ -55,6 +56,38 @@ function safePath(cwd: string, target: string): string {
   catch { throw new Error(`Path escapes workspace via symlink: ${target}`); }
   if (!isInsideRoot(realAncestor, realRoot)) throw new Error(`Path escapes workspace via symlink: ${target}`);
   return path.join(realAncestor, path.relative(cursor, abs));
+}
+
+export const DEFAULT_AGENTS_GUIDE_MAX_BYTES = 8 * 1024;
+const AGENTS_GUIDE_TRUNC_SUFFIX = "\n[AGENTS.md truncated to size limit]";
+
+// Turn-0 冻结加载可选工作区 AGENTS.md：强制经 safePath 阻断软链接越界，按 UTF-8 字节安全截断（默认 8KB）；文件不存在或越界时返回空串确保零回归
+export function loadWorkspaceAgentsGuide(workspaceRoot: string, maxBytes = DEFAULT_AGENTS_GUIDE_MAX_BYTES): string {
+  if (maxBytes <= 0 || !hasEntry(workspaceRoot)) return "";
+  const candidate = path.join(workspaceRoot, "AGENTS.md");
+  if (!hasEntry(candidate)) return "";
+  let safeAbs: string;
+  try { safeAbs = safePath(workspaceRoot, "AGENTS.md"); }
+  catch { return ""; }
+  try {
+    if (!statSync(safeAbs).isFile()) return "";
+    const raw = readFileSync(safeAbs, "utf8").trim();
+    if (!raw) return "";
+    if (Buffer.byteLength(raw, "utf8") <= maxBytes) return raw;
+    const suffixBytes = Buffer.byteLength(AGENTS_GUIDE_TRUNC_SUFFIX, "utf8");
+    if (maxBytes <= suffixBytes) return sliceUtf8Bytes(raw, maxBytes);
+    return `${sliceUtf8Bytes(raw, maxBytes - suffixBytes).trimEnd()}${AGENTS_GUIDE_TRUNC_SUFFIX}`;
+  } catch {
+    return "";
+  }
+}
+
+// 将 Turn-0 冻结加载的工作区 AGENTS.md 拼入静态系统提示词（为空时原样返回，保证单会话内 KV-Cache 前缀零漂移）
+export function composeSystemPromptWithAgentsGuide(staticSystemPrompt: string, agentsGuide?: string): string {
+  const trimmed = agentsGuide?.trim();
+  return trimmed
+    ? `${staticSystemPrompt}\n\n<workspace_agents_guide source="AGENTS.md" read_only="true">\n${trimmed}\n</workspace_agents_guide>`
+    : staticSystemPrompt;
 }
 
 // 统一用 execFile（而非 exec）直接传参数组执行 git：完全绕开 Shell 解释器，杜绝命令注入，且在无提交的新仓库优雅降级而非抛崩

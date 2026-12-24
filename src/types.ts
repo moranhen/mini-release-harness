@@ -45,13 +45,14 @@ export interface ProviderRequest { systemPrompt: string; messages: AgentMessage[
 export interface ProviderResponse { message: AgentMessage; usage: UsageStats; finishReason?: string }
 export interface LLMProvider { complete(req: ProviderRequest): Promise<ProviderResponse> }
 
-// 审计与回放并重的事件模型：message/compaction 负责状态重放，usage/prefix_drift/tool_intercepted 负责可观测与安全审计
+// 审计与回放并重的事件模型：message/compaction 负责状态重放，usage/prefix_drift/tool_intercepted/circuit_breaker 负责可观测与安全审计
 export type SessionEventPayload =
   | { type: "message"; message: AgentMessage }
   | { type: "usage"; turn: number; usage: UsageStats; prefixHash: string }
   | { type: "compaction"; droppedCount: number; estimatedTokensBefore: number; summary: string; messages: AgentMessage[] }
   | { type: "prefix_drift"; turn: number; expectedHash: string; actualHash: string }
-  | { type: "tool_intercepted"; toolCallId: string; toolName: string; reason: string };
+  | { type: "tool_intercepted"; toolCallId: string; toolName: string; reason: string }
+  | { type: "circuit_breaker"; turn: number; toolCallId: string; toolName: string; canonicalArgs: string; consecutiveFailures: number; reason: string };
 
 export type SessionEvent = SessionEventPayload & { index: number; ts: string };
 export type PreToolDecision = { allow: true } | { allow: false; reason: string };
@@ -63,6 +64,6 @@ export interface LoopResult {
   turns: number;
   usage: UsageStats;
   cacheHitRate: number;
-  stopReason: "completed" | "max_turns" | "aborted";
+  stopReason: "completed" | "max_turns" | "aborted" | "circuit_breaker";
   prefixHash: string;
 }

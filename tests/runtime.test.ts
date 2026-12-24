@@ -13,7 +13,7 @@ import {
   transformContext,
   truncateAndOffload,
 } from "../src/context.js";
-import { agentLoop } from "../src/loop.js";
+import { agentLoop, canonicalizeToolArgs } from "../src/loop.js";
 import {
   createProvider,
   makeUsage,
@@ -24,7 +24,12 @@ import {
   transformMessages,
 } from "../src/provider.js";
 import { SessionStore } from "../src/session.js";
-import { createDefaultTools, STATIC_SYSTEM_PROMPT } from "../src/tools.js";
+import {
+  composeSystemPromptWithAgentsGuide,
+  createDefaultTools,
+  loadWorkspaceAgentsGuide,
+  STATIC_SYSTEM_PROMPT,
+} from "../src/tools.js";
 import type { AgentMessage, ToolDef } from "../src/types.js";
 
 const tmpRoot = mkdtempSync(path.join(tmpdir(), "mini-release-harness-test-"));
@@ -876,6 +881,209 @@ describe("loop.ts — dual-layer agentLoop invariants", () => {
     assert.equal(abortRes.stopReason, "aborted");
     assert.equal(abortRes.turns, 0);
   });
+
+  it("trips circuit breaker on 3 consecutive identical (tool, canonicalArgs) failures, backfills sibling tool_results, and audits to SessionStore", async () => {
+    const executed: string[] = [];
+    const failingTool: ToolDef<{ a: number; b: { x: number; y: number } }> = {
+      name: "deploy_check",
+      description: "Checks deployment target",
+      parameters: z.object({ a: z.number(), b: z.object({ x: z.number(), y: z.number() }) }),
+      execute: () => {
+        executed.push("deploy_check");
+        throw new Error("connection refused");
+      },
+    };
+    const siblingTool: ToolDef = {
+      name: "sibling_noop",
+      description: "Should be skipped once breaker trips",
+      parameters: z.object({}),
+      execute: () => {
+        executed.push("sibling_noop");
+        return "should not run";
+      },
+    };
+
+    const sess = new SessionStore("circuit-breaker-trip", path.join(tmpRoot, "sessions"));
+    const provider = new MockReplayProvider([
+      {
+        message: {
+          role: "assistant",
+          content: null,
+          tool_calls: [{ id: "cb_1", name: "deploy_check", arguments: '{"a":1,"b":{"x":10,"y":20}}' }],
+        },
+        usage: makeUsage({ promptTokens: 200, cachedTokens: 0 }),
+      },
+      {
+        message: {
+          role: "assistant",
+          content: null,
+          // Reordered top-level and nested JSON keys must map to the exact same canonicalArgs key
+          tool_calls: [{ id: "cb_2", name: "deploy_check", arguments: '{"b":{"y":20,"x":10},"a":1}' }],
+        },
+        usage: makeUsage({ promptTokens: 260, cachedTokens: 200 }),
+      },
+      {
+        message: {
+          role: "assistant",
+          content: null,
+          // 3rd identical failure followed by a sibling tool_call that must be skipped with synthetic tool_result
+          tool_calls: [
+            { id: "cb_3", name: "deploy_check", arguments: ' { "b" : { "x": 10, "y": 20 }, "a" : 1 } ' },
+            { id: "cb_4_sibling", name: "sibling_noop", arguments: "{}" },
+          ],
+        },
+        usage: makeUsage({ promptTokens: 320, cachedTokens: 260 }),
+      },
+      // Should NEVER be reached because circuit breaker trips at turn 3
+      { message: { role: "assistant", content: "unreachable turn 4" }, usage: makeUsage() },
+    ]);
+
+    assert.equal(
+      canonicalizeToolArgs('{"b":{"y":20,"x":10},"a":1}'),
+      canonicalizeToolArgs('{"a":1,"b":{"x":10,"y":20}}'),
+    );
+    assert.equal(canonicalizeToolArgs("  {bad json  "), "{bad json");
+
+    const res = await agentLoop({
+      provider,
+      staticSystemPrompt: "STATIC",
+      tools: [failingTool, siblingTool],
+      initialPrompt: "Run deploy check",
+      session: sess,
+      maxTurns: 10,
+    });
+
+    assert.equal(res.stopReason, "circuit_breaker");
+    assert.equal(res.turns, 3);
+    assert.equal(provider.calls.length, 3);
+    assert.deepEqual(executed, ["deploy_check", "deploy_check", "deploy_check"]);
+
+    // Final structured assistant stop message states tool name and reason
+    assert.ok(res.finalText.includes("[Circuit Breaker]"));
+    assert.ok(res.finalText.includes("deploy_check"));
+    assert.ok(res.finalText.includes("connection refused"));
+    assert.ok(res.finalText.includes('{"a":1,"b":{"x":10,"y":20}}'));
+
+    // Sibling tool_call received valid synthetic tool_result before final assistant stop message
+    const siblingResult = res.messages.find((m) => m.role === "tool" && m.tool_call_id === "cb_4_sibling");
+    assert.ok(siblingResult);
+    assert.equal(siblingResult.content, "Skipped due to circuit breaker");
+    assert.equal(siblingResult.synthetic, true);
+    const lastMsg = res.messages[res.messages.length - 1]!;
+    assert.equal(lastMsg.role, "assistant");
+    assert.equal(lastMsg.content, res.finalText);
+
+    // SessionStore recorded circuit_breaker audit event and replays cleanly for resume without orphan tool_calls
+    const cbEvents = sess.getEvents().filter((e) => e.type === "circuit_breaker");
+    assert.equal(cbEvents.length, 1);
+    assert.equal(cbEvents[0]!.turn, 3);
+    assert.equal(cbEvents[0]!.toolName, "deploy_check");
+    assert.equal(cbEvents[0]!.canonicalArgs, '{"a":1,"b":{"x":10,"y":20}}');
+    assert.equal(cbEvents[0]!.consecutiveFailures, 3);
+    assert.ok(cbEvents[0]!.reason.includes("connection refused"));
+
+    const replayed = sess.loadMessages();
+    assert.equal(replayed.length, res.messages.length);
+    // Resuming with a new user message must keep 1:1 tool_call/tool_result pairing (no extra synthetic healing needed)
+    const sanitized = transformMessages([...replayed, { role: "user", content: "Let us try another host." }]);
+    assert.equal(sanitized.length, replayed.length + 1);
+  });
+
+  it("does not trip circuit breaker on recovered streaks, varied args/tools, or when disabled; trips on repeated HITL denial", async () => {
+    let attempts = 0;
+    const flakyRetryTool: ToolDef<{ target: string }> = {
+      name: "flaky_retry",
+      description: "Fails twice on same target, succeeds on 3rd",
+      parameters: z.object({ target: z.string() }),
+      execute: ({ target }) => {
+        attempts++;
+        if (target === "same" && attempts <= 2) throw new Error(`transient-${attempts}`);
+        if (target.startsWith("diff-")) throw new Error(`bad-${target}`);
+        return `ok-${target}`;
+      },
+    };
+    const otherFailingTool: ToolDef<{ target: string }> = {
+      name: "other_fail",
+      description: "Always fails",
+      parameters: z.object({ target: z.string() }),
+      execute: () => {
+        throw new Error("other-err");
+      },
+    };
+
+    // Case A: 2 identical failures -> 1 success (resets streak) -> 3 failures with different args -> 2 failures alternating tools -> completes!
+    const providerA = new MockReplayProvider([
+      { message: { role: "assistant", content: null, tool_calls: [{ id: "a1", name: "flaky_retry", arguments: '{"target":"same"}' }] }, usage: makeUsage() },
+      { message: { role: "assistant", content: null, tool_calls: [{ id: "a2", name: "flaky_retry", arguments: '{"target":"same"}' }] }, usage: makeUsage() },
+      { message: { role: "assistant", content: null, tool_calls: [{ id: "a3", name: "flaky_retry", arguments: '{"target":"same"}' }] }, usage: makeUsage() },
+      {
+        message: {
+          role: "assistant",
+          content: null,
+          tool_calls: [
+            { id: "a4", name: "flaky_retry", arguments: '{"target":"diff-1"}' },
+            { id: "a5", name: "flaky_retry", arguments: '{"target":"diff-2"}' },
+            { id: "a6", name: "flaky_retry", arguments: '{"target":"diff-3"}' },
+            { id: "a7", name: "other_fail", arguments: '{"target":"diff-3"}' },
+            { id: "a8", name: "flaky_retry", arguments: '{"target":"diff-3"}' },
+          ],
+        },
+        usage: makeUsage(),
+      },
+      { message: { role: "assistant", content: "Recovered cleanly across retries and varied calls." }, usage: makeUsage() },
+    ]);
+
+    const resA = await agentLoop({
+      provider: providerA,
+      staticSystemPrompt: "STATIC",
+      tools: [flakyRetryTool, otherFailingTool],
+      initialPrompt: "Test non-tripping patterns",
+    });
+    assert.equal(resA.stopReason, "completed");
+    assert.equal(resA.finalText, "Recovered cleanly across retries and varied calls.");
+
+    // Case B: maxConsecutiveToolFailures <= 0 disables circuit breaker
+    const disabledProvider = new MockReplayProvider([
+      { message: { role: "assistant", content: null, tool_calls: [{ id: "d1", name: "other_fail", arguments: '{"target":"x"}' }] }, usage: makeUsage() },
+      { message: { role: "assistant", content: null, tool_calls: [{ id: "d2", name: "other_fail", arguments: '{"target":"x"}' }] }, usage: makeUsage() },
+      { message: { role: "assistant", content: null, tool_calls: [{ id: "d3", name: "other_fail", arguments: '{"target":"x"}' }] }, usage: makeUsage() },
+      { message: { role: "assistant", content: "Finished with breaker disabled." }, usage: makeUsage() },
+    ]);
+    const resDisabled = await agentLoop({
+      provider: disabledProvider,
+      staticSystemPrompt: "STATIC",
+      tools: [otherFailingTool],
+      initialPrompt: "Disable breaker",
+      maxConsecutiveToolFailures: 0,
+    });
+    assert.equal(resDisabled.stopReason, "completed");
+    assert.equal(resDisabled.finalText, "Finished with breaker disabled.");
+
+    // Case C: repeated HITL denials count as failures and trip at configured threshold
+    const highRiskTool: ToolDef<{ version: string }> = {
+      name: "publish_release_draft",
+      description: "High risk",
+      highRisk: true,
+      parameters: z.object({ version: z.string() }),
+      execute: () => "published",
+    };
+    const hitlProvider = new MockReplayProvider([
+      { message: { role: "assistant", content: null, tool_calls: [{ id: "h1", name: "publish_release_draft", arguments: '{"version":"v1"}' }] }, usage: makeUsage() },
+      { message: { role: "assistant", content: null, tool_calls: [{ id: "h2", name: "publish_release_draft", arguments: '{"version":"v1"}' }] }, usage: makeUsage() },
+      { message: { role: "assistant", content: "unreachable" }, usage: makeUsage() },
+    ]);
+    const resHitl = await agentLoop({
+      provider: hitlProvider,
+      staticSystemPrompt: "STATIC",
+      tools: [highRiskTool],
+      initialPrompt: "Publish v1",
+      maxConsecutiveToolFailures: 2,
+      preToolHook: () => ({ allow: false, reason: "HITL denied" }),
+    });
+    assert.equal(resHitl.stopReason, "circuit_breaker");
+    assert.equal(resHitl.turns, 2);
+    assert.ok(resHitl.finalText.includes("HITL denied"));
+  });
 });
 
 describe("tools.ts — 4 hot-layer tools, parallel collector, and HITL gate", () => {
@@ -1068,5 +1276,101 @@ describe("tools.ts — 4 hot-layer tools, parallel collector, and HITL gate", ()
     );
     assert.equal(existsSync(path.join(outsideDir, "nested/pwn.md")), false);
     assert.equal(existsSync(path.join(outsideDir, "dangling-pwn.md")), false);
+  });
+
+  it("loads optional workspace AGENTS.md once at Turn 0 with UTF-8 cap, zero prefix drift on mid-session edits, and symlink escape protection", async () => {
+    // 1. Absent AGENTS.md leaves static prompt 100% unchanged
+    const emptyWs = path.join(tmpRoot, "agents-absent");
+    mkdirSync(emptyWs, { recursive: true });
+    assert.equal(loadWorkspaceAgentsGuide(emptyWs), "");
+    assert.equal(composeSystemPromptWithAgentsGuide(STATIC_SYSTEM_PROMPT, loadWorkspaceAgentsGuide(emptyWs)), STATIC_SYSTEM_PROMPT);
+
+    // 2. Present AGENTS.md frozen at Turn 0: mid-session edit on disk causes zero prefix_drift
+    const activeWs = path.join(tmpRoot, "agents-frozen");
+    mkdirSync(activeWs, { recursive: true });
+    const agentsPath = path.join(activeWs, "AGENTS.md");
+    writeFileSync(agentsPath, "# Repo Guide V1\n- Always run npm test before release.\n", "utf8");
+
+    const frozenGuide = loadWorkspaceAgentsGuide(activeWs);
+    assert.ok(frozenGuide.includes("Repo Guide V1"));
+    const session1Prompt = composeSystemPromptWithAgentsGuide(STATIC_SYSTEM_PROMPT, frozenGuide);
+    assert.ok(session1Prompt.includes('<workspace_agents_guide source="AGENTS.md" read_only="true">'));
+
+    const mutateAgentsTool: ToolDef = {
+      name: "edit_agents_md",
+      description: "Mutates AGENTS.md mid-session on disk",
+      parameters: z.object({}),
+      execute: () => {
+        writeFileSync(agentsPath, "# Repo Guide V2\n- Updated mid-session rule.\n", "utf8");
+        return "AGENTS.md updated on disk to V2";
+      },
+    };
+
+    const sess = new SessionStore("agents-frozen-session", path.join(tmpRoot, "sessions"));
+    const provider1 = new MockReplayProvider([
+      {
+        message: { role: "assistant", content: null, tool_calls: [{ id: "am_1", name: "edit_agents_md", arguments: "{}" }] },
+        usage: makeUsage({ promptTokens: 400, cachedTokens: 0 }),
+      },
+      {
+        message: { role: "assistant", content: "Completed with Turn-0 frozen AGENTS.md." },
+        usage: makeUsage({ promptTokens: 460, cachedTokens: 400 }),
+      },
+    ]);
+
+    const run1 = await agentLoop({
+      provider: provider1,
+      staticSystemPrompt: session1Prompt,
+      tools: [mutateAgentsTool],
+      initialPrompt: "Edit AGENTS.md mid-session",
+      cwd: activeWs,
+      session: sess,
+    });
+    assert.equal(run1.stopReason, "completed");
+    assert.equal(sess.getEvents().filter((e) => e.type === "prefix_drift").length, 0);
+    const usageHashes = sess.getEvents().filter((e) => e.type === "usage").map((e) => e.prefixHash);
+    assert.equal(usageHashes.length, 2);
+    assert.equal(usageHashes[0], usageHashes[1]);
+    assert.ok(provider1.calls[0]!.systemPrompt.includes("Repo Guide V1"));
+    assert.ok(provider1.calls[1]!.systemPrompt.includes("Repo Guide V1"));
+    assert.equal(provider1.calls[1]!.systemPrompt.includes("Repo Guide V2"), false);
+
+    // Next fresh session loads updated V2 AGENTS.md
+    const session2Guide = loadWorkspaceAgentsGuide(activeWs);
+    assert.ok(session2Guide.includes("Repo Guide V2"));
+    assert.equal(session2Guide.includes("Repo Guide V1"), false);
+
+    // 3. UTF-8 byte-safe size cap (no U+FFFD corruption on CJK/emoji boundaries)
+    const bigWs = path.join(tmpRoot, "agents-big-utf8");
+    mkdirSync(bigWs, { recursive: true });
+    writeFileSync(path.join(bigWs, "AGENTS.md"), "规范约束🚀".repeat(500), "utf8");
+    for (const limit of [24, 64, 128, 255, 256, 257]) {
+      const capped = loadWorkspaceAgentsGuide(bigWs, limit);
+      assert.ok(Buffer.byteLength(capped, "utf8") <= limit, `Exceeded limit=${limit}`);
+      assert.ok(!capped.includes("\uFFFD"), `Unexpected U+FFFD at limit=${limit}`);
+    }
+    const capped256 = loadWorkspaceAgentsGuide(bigWs, 256);
+    assert.ok(capped256.includes("[AGENTS.md truncated to size limit]"));
+
+    // 4. Security: symlinked AGENTS.md escaping workspace or dangling symlink is blocked safely
+    const outsideSecretDir = path.join(tmpRoot, "agents-outside-secret");
+    mkdirSync(outsideSecretDir, { recursive: true });
+    const outsideSecretFile = path.join(outsideSecretDir, "secret.txt");
+    writeFileSync(outsideSecretFile, "OUTSIDE_SECRET_DO_NOT_LEAK=12345\n", "utf8");
+
+    const escapeWs = path.join(tmpRoot, "agents-symlink-escape");
+    mkdirSync(escapeWs, { recursive: true });
+    symlinkSync(outsideSecretFile, path.join(escapeWs, "AGENTS.md"));
+    assert.equal(loadWorkspaceAgentsGuide(escapeWs), "");
+
+    const danglingWs = path.join(tmpRoot, "agents-symlink-dangling");
+    mkdirSync(danglingWs, { recursive: true });
+    symlinkSync(path.join(outsideSecretDir, "does-not-exist.md"), path.join(danglingWs, "AGENTS.md"));
+    assert.equal(loadWorkspaceAgentsGuide(danglingWs), "");
+
+    // Directory named AGENTS.md is ignored safely
+    const dirWs = path.join(tmpRoot, "agents-dir");
+    mkdirSync(path.join(dirWs, "AGENTS.md"), { recursive: true });
+    assert.equal(loadWorkspaceAgentsGuide(dirWs), "");
   });
 });
