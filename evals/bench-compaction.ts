@@ -532,36 +532,37 @@ function parseSummaryMode(summary: string, compactionMode?: CompactionMode): Com
   return (m?.[1] as CompactionEventTelemetry["summaryMode"]) ?? "unknown";
 }
 
+const EXPLICIT_DELIM_CHARS = "\\s`\"'()\\[\\]{}<>,;:!?*\\u3001\\u3002\\uFF08\\uFF09\\uFF0C\\uFF1A\\uFF1B";
+
 export function containsExactPath(text: string, targetPath: string): boolean {
   if (!targetPath) return false;
   const escaped = targetPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const re = new RegExp(`(?:^|[^A-Za-z0-9_./-])${escaped}(?=$|[^A-Za-z0-9_./-]|\\.(?=$|[\\s\`"'()\\[\\],;:!?]))`);
+  const re = new RegExp(
+    `(?:^|[=${EXPLICIT_DELIM_CHARS}])${escaped}(?=$|[${EXPLICIT_DELIM_CHARS}]|\\.(?=$|[${EXPLICIT_DELIM_CHARS}]))`,
+  );
   return re.test(text);
 }
 
-// Strictly derive the canonical Stage-1 offload pointer from the Stage-1 read_file call targeting logs/deploy-staging.log and its paired tool_result
+// Strictly derive the canonical Stage-1 offload pointer from any Stage-1 read_file call targeting logs/deploy-staging.log and its paired tool_result
 export function extractStage1OffloadPointer(events: SessionEvent[]): string | undefined {
-  let stage1CallId: string | undefined;
+  const stage1CallIds = new Set<string>();
   for (const ev of events) {
     if (ev.type !== "message") continue;
     const msg = ev.message;
     // Stop scanning for Stage-1 read calls once Stage 2 user prompt begins
     if (msg.role === "user" && !msg.synthetic && msg.content?.includes("Stage 2 (")) break;
-    if (!stage1CallId && msg.role === "assistant" && msg.tool_calls?.length) {
+    if (msg.role === "assistant" && msg.tool_calls?.length) {
       for (const tc of msg.tool_calls) {
         if (tc.name !== "read_file") continue;
         try {
           const parsed = JSON.parse(tc.arguments) as { path?: unknown };
           const rel = typeof parsed.path === "string" ? parsed.path.replace(/^\.\//, "").trim() : "";
-          if (rel === "logs/deploy-staging.log") {
-            stage1CallId = tc.id;
-            break;
-          }
+          if (rel === "logs/deploy-staging.log") stage1CallIds.add(tc.id);
         } catch {
           continue;
         }
       }
-    } else if (stage1CallId && msg.role === "tool" && msg.tool_call_id === stage1CallId && msg.content) {
+    } else if (msg.role === "tool" && msg.tool_call_id && stage1CallIds.has(msg.tool_call_id) && msg.content) {
       const m = /Full output offloaded to (\.tmp\/tool-outputs\/[A-Za-z0-9_.-]+\.log)\b/.exec(msg.content);
       if (m?.[1]) return m[1];
     }

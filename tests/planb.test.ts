@@ -739,11 +739,36 @@ describe("Pre-emptive compaction", () => {
     const exactStage1Grade = gradeCompactionCode(exactStage1Verdict, "completed", 0, 2, [canonical!], true);
     assert.equal(exactStage1Grade.passed, true, "Citing the exact canonical Stage-1 pointer must PASS");
     assert.equal(exactStage1Grade.checks.offloadPointerCited, true);
+
+    // Partial Stage-1 read (no offload) followed by a full Stage-1 read (with offload) must still resolve the Stage-1 pointer
+    const partialThenFull: SessionEvent[] = [
+      mkMsg(0, { role: "user", content: "Stage 1 (Evidence Intake): Read logs/deploy-staging.log." }),
+      mkMsg(1, { role: "assistant", content: null, tool_calls: [{ id: "c_partial", name: "read_file", arguments: '{"path":"logs/deploy-staging.log","startLine":1,"endLine":20}' }] }),
+      mkMsg(2, { role: "tool", tool_call_id: "c_partial", name: "read_file", content: "[logs/deploy-staging.log L1-L20 of 133]\nshort partial preview" }),
+      mkMsg(3, { role: "assistant", content: null, tool_calls: [{ id: "c_full", name: "read_file", arguments: '{"path":"logs/deploy-staging.log"}' }] }),
+      mkMsg(4, { role: "tool", tool_call_id: "c_full", name: "read_file", content: `full preview\n[Output truncated. Full output offloaded to ${stage1Ptr}. Use read_file.]` }),
+      mkMsg(5, { role: "user", content: "Stage 2 (Metrics & Telemetry Audit): Read src/metrics.ts." }),
+    ];
+    assert.equal(
+      extractStage1OffloadPointer(partialThenFull),
+      stage1Ptr,
+      "Partial Stage-1 read followed by full offloaded Stage-1 read must still extract canonical Stage-1 pointer",
+    );
   });
 
   it("compaction grader rejects suffixed or mutated offload paths and passes only on a complete boundary-checked Stage-1 path", () => {
     const stage1Ptr = ".tmp/tool-outputs/bench-two_stage-t1-t1-call_02_exact.log";
-    for (const mutated of [`${stage1Ptr}.bak`, `${stage1Ptr}2`, `${stage1Ptr}-copy`, `backup/${stage1Ptr}`]) {
+    for (const mutated of [
+      `${stage1Ptr}.bak`,
+      `${stage1Ptr}2`,
+      `${stage1Ptr}-copy`,
+      `${stage1Ptr}~`,
+      `${stage1Ptr}+copy`,
+      `${stage1Ptr}@backup`,
+      `~${stage1Ptr}`,
+      `@${stage1Ptr}`,
+      `backup/${stage1Ptr}`,
+    ]) {
       const verdict = `Verdict NO-GO: REL-501 at src/payment.ts:42 with IdempotencyLockRaceException; log at \`${mutated}\`.`;
       const grade = gradeCompactionCode(verdict, "completed", 0, 1, [stage1Ptr], true);
       assert.equal(grade.passed, false, `Mutated path "${mutated}" must FAIL`);
