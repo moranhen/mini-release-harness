@@ -47,7 +47,29 @@ export interface ProviderRequest { systemPrompt: string; messages: AgentMessage[
 export interface ProviderResponse { message: AgentMessage; usage: UsageStats; finishReason?: string }
 export interface LLMProvider { readonly model?: string; complete(req: ProviderRequest): Promise<ProviderResponse> }
 
-export interface PreemptiveCompactionConfig { enabled?: boolean; prewarmRatio?: number; compactRatio?: number }
+export interface ObservationMaskingConfig {
+  enabled: boolean;
+  /** Token utilization ratio to trigger one-shot batch masking (default: 0.60) */
+  triggerRatio?: number;
+  /** Number of most recent `role: "tool"` messages to keep verbatim (default: 2) */
+  keepRecentToolResults?: number;
+  /** Only mask tool outputs >= this character length (default: 400) */
+  minCharsToMask?: number;
+}
+
+export interface PreemptiveCompactionConfig {
+  enabled?: boolean;
+  prewarmRatio?: number;
+  compactRatio?: number;
+  /** Optional L1 zero-cost Observation Masking stage before L2 summarization */
+  observationMasking?: ObservationMaskingConfig;
+  /** Minimum droppable prefix token ratio (0..1) required before starting background prewarm (default: 0) */
+  minDroppableRatio?: number;
+  /** When true, only arm background prewarm after tool-call turns to avoid 60%-74% terminal-turn waste (default: false) */
+  prewarmOnToolTurnOnly?: boolean;
+  /** Strategy on M2 overshoot or prewarm failure at >= compactRatio (default: "deterministic") */
+  fallbackPolicy?: "deterministic" | "sync_llm";
+}
 export interface ArbiterConfig { provider: LLMProvider; model?: string; timeoutMs?: number }
 export interface PhaseRoute {
   type: "phase_route";
@@ -61,7 +83,7 @@ export interface PhaseRoute {
 // 审计与回放并重的事件模型：message/compaction 负责状态重放，usage/prefix_drift/tool_intercepted/circuit_breaker/hitl_*/turn_metrics/run_* 负责可观测、SSE 流式回放与安全审计
 export type SessionStatus = "idle" | "running" | "waiting_hitl" | "error";
 
-export type CompactionMode = "preemptive_swap" | "sync_fallback" | "sync_blocking";
+export type CompactionMode = "observation_masking" | "preemptive_swap" | "sync_fallback" | "sync_blocking";
 
 export type PrefixRebaseReason = "cache_ttl_expired" | "memory_upgraded" | "toolset_changed";
 
@@ -69,7 +91,7 @@ export type SessionEventPayload =
   | { type: "session_meta"; title?: string; workspaceRoot?: string; mode?: string; memoryVersion?: number; toolsetHash?: string }
   | { type: "message"; message: AgentMessage }
   | { type: "usage"; turn: number; usage: UsageStats; prefixHash: string }
-  | { type: "compaction"; droppedCount: number; estimatedTokensBefore: number; summary: string; messages: AgentMessage[]; mode?: "preemptive-swap" | "standard"; compactionMode?: CompactionMode; waitMs?: number; compactionStallMs?: number; prewarmTriggered?: boolean }
+  | { type: "compaction"; droppedCount: number; estimatedTokensBefore: number; summary: string; messages: AgentMessage[]; mode?: "preemptive-swap" | "standard" | "observation-masking"; compactionMode?: CompactionMode; waitMs?: number; compactionStallMs?: number; prewarmTriggered?: boolean; maskedCount?: number; maskedToolCallIds?: string[] }
   | PhaseRoute
   | { type: "prefix_drift"; turn: number; expectedHash: string; actualHash: string }
   | { type: "prefix_rebased"; turn: number; previousHash: string; newHash: string; reason: PrefixRebaseReason; idleMs?: number; previousMemoryVersion?: number; newMemoryVersion?: number; newToolsetHash?: string }

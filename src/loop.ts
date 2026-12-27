@@ -8,7 +8,7 @@ import { GroundingEvidence } from "./arbiter.js";
 import { cacheRate, sumUsage } from "./provider.js";
 import { buildUserMessageWithMetadata, canonicalizeTools, computePrefixHash, PrefixDriftError, PreemptiveCompaction, sortKeysDeep, transformContextAsync, truncateAndOffload, type CompactionSummarizer } from "./context.js";
 import type { SessionStore } from "./session.js";
-import type { AgentMessage, ArbiterConfig, LLMProvider, LoopResult, PhaseRoute, PreemptiveCompactionConfig, PreToolHook, ToolCall, ToolContext, ToolDef, UsageStats } from "./types.js";
+import type { AgentMessage, ArbiterConfig, LLMProvider, LoopResult, ObservationMaskingConfig, PhaseRoute, PreemptiveCompactionConfig, PreToolHook, ToolCall, ToolContext, ToolDef, UsageStats } from "./types.js";
 
 export interface PrefixRebaseOptions {
   cacheTtlMs?: number;
@@ -35,6 +35,7 @@ export interface AgentLoopOptions {
   keepRecentMessages?: number;
   // 可选异步增量压缩器（如 createLlmIterativeCompactor）；未注入时自动走零成本确定性压缩
   compactor?: CompactionSummarizer;
+  observationMasking?: ObservationMaskingConfig;
   preemptiveCompaction?: PreemptiveCompactionConfig;
   arbiter?: ArbiterConfig;
   offloadMaxBytes?: number;
@@ -183,6 +184,7 @@ async function runLoop(opts: AgentLoopOptions, scheduler?: PreemptiveCompaction)
         compactThreshold: opts.compactThreshold,
         keepRecentMessages: opts.keepRecentMessages,
         compactor: opts.compactor,
+        observationMasking: opts.observationMasking ?? opts.preemptiveCompaction?.observationMasking,
         signal: opts.signal,
       };
       const comp = scheduler ? await scheduler.beforeCall(messages, contextOptions) : await transformContextAsync(messages, contextOptions);
@@ -280,6 +282,10 @@ async function runLoop(opts: AgentLoopOptions, scheduler?: PreemptiveCompaction)
         lastFailureKey = null;
         consecutiveFailures = 0;
         pushMsg(buildUserMessageWithMetadata(steering, getMeta()));
+      }
+      // tool_calls 回合完成后必然存在下一轮 LLM 调用：当启用 prewarmOnToolTurnOnly 时在此精准触发后台预热，消除 60%-74% 终结回合投机浪费
+      if (scheduler?.prewarmOnToolTurnOnly && turns < maxTurns && !opts.signal?.aborted) {
+        scheduler.maybePrewarm(messages, contextOptions);
       }
     }
 

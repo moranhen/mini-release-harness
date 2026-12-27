@@ -72,8 +72,34 @@ The legacy transform functions and unconfigured loop SHALL retain their strict g
 ---
 
 ### Requirement: Critical-Path Compaction Stall Telemetry
-`transformContextAsync` and `PreemptiveCompaction.beforeCall` SHALL record exact critical-path turn-boundary stall telemetry on compacted results and persisted `compaction` `SessionEvent` records while keeping legacy `mode` (`"preemptive-swap" | "standard"`) and `waitMs` fields backwards-compatible.
+`transformContextAsync` and `PreemptiveCompaction.beforeCall` SHALL record exact critical-path turn-boundary stall telemetry on compacted results and persisted `compaction` `SessionEvent` records while keeping legacy `mode` (`"preemptive-swap" | "standard" | "observation-masking"`) and `waitMs` fields backwards-compatible.
 
-#### Scenario: Distinguishing preemptive swap, sync fallback, and sync blocking stalls
-- **WHEN** compaction completes at the 75% turn boundary
-- **THEN** the compacted result and `SessionStore` `compaction` event SHALL include `compactionStallMs` (exact non-negative wall-clock ms spent blocking on the turn boundary before calling the LLM), `waitMs` (rounded integer ms), `prewarmTriggered` (`boolean`), and `compactionMode` (`"preemptive_swap"` when a prewarmed draft is atomically swapped, `"sync_fallback"` when the preemptive scheduler falls back to synchronous compaction or jumps over the prewarm band, or `"sync_blocking"` when running legacy `transformContextAsync`).
+#### Scenario: Distinguishing observation masking, preemptive swap, sync fallback, and sync blocking stalls
+- **WHEN** compaction completes at a turn boundary
+- **THEN** the compacted result and `SessionStore` `compaction` event SHALL include `compactionStallMs` (exact non-negative wall-clock ms spent blocking on the turn boundary before calling the LLM), `waitMs` (rounded integer ms), `prewarmTriggered` (`boolean`), `compactionMode` (`"observation_masking"` when L1 tool result clearing handles the budget without L2 summarization, `"preemptive_swap"` when a prewarmed draft is atomically swapped, `"sync_fallback"` when the preemptive scheduler falls back to synchronous compaction or jumps over the prewarm band, or `"sync_blocking"` when running legacy `transformContextAsync`), and optional `maskedCount` / `maskedToolCallIds` when L1 masking ran.
+
+---
+
+### Requirement: L1 Zero-Cost Observation Masking (Tool Result Clearing)
+`maskStaleToolResults(messages, opts)` and opt-in `ObservationMaskingConfig` (`enabled: boolean`, `triggerRatio?: number` default `0.60`, `keepRecentToolResults?: number` default `2`, `minCharsToMask?: number` default `400`) SHALL provide a zero-LLM-call L1 slimming stage before L2 compaction, defaulting to OFF when omitted.
+
+#### Scenario: Safety invariants, pointer preservation, and lossless SessionStore replay
+- **WHEN** `observationMasking.enabled` is `true` and `estimatedTokensBefore / contextWindowTokens >= triggerRatio`
+- **THEN** `maskStaleToolResults` SHALL inspect only `role: "tool"` messages older than the most recent `keepRecentToolResults` tool results
+- **AND** MUST NEVER delete a `role: "tool"` message, mutate input `messages[]` in place, alter `tool_call_id` or `name`, or mask `synthetic: true` messages, already-masked `[masked tool_result:` messages, HITL denials (`blocked by PreToolHook`), or outputs shorter than `minCharsToMask`
+- **AND** SHALL replace offloaded outputs containing `.tmp/tool-outputs/*.log` paths with `[masked tool_result: <name> (<rawLen> chars cleared; full output offloaded at <paths>; use read_file if needed)]` and other eligible outputs with `[masked tool_result: <name> (<rawLen> chars cleared to preserve context budget; preview: "<120-char single-line preview>"; re-read if needed)]`
+- **AND** SHALL apply masking only when at least 1 message was masked and `estimatedTokensAfter < estimatedTokensBefore`
+- **AND** when L1 masking brings usage below `compactRatio`, `PreemptiveCompaction.beforeCall` SHALL return `compacted: true`, `compactionMode: "observation_masking"`, `droppedCount: 0`, `maskedCount`, `maskedToolCallIds`, dispose any invalidated L2 draft, and persist the full masked `messages` snapshot on the `compaction` event so `SessionStore.loadMessages()` replays the exact masked history losslessly.
+
+---
+
+### Requirement: Smarter L2 Pre-emptive Compaction Guards
+`PreemptiveCompactionConfig` SHALL support three opt-in backwards-compatible guards: `minDroppableRatio?: number` (default `0`), `prewarmOnToolTurnOnly?: boolean` (default `false`), and `fallbackPolicy?: "deterministic" | "sync_llm"` (default `"deterministic"`).
+
+#### Scenario: Preventing shallow splits, terminal-turn speculative waste, and rigid fallback
+- **WHEN** `minDroppableRatio > 0`
+- **THEN** `PreemptiveCompaction` SHALL NOT start background prewarm unless `estimateTokens(messages.slice(0, split)) / estimatedTokensBefore >= minDroppableRatio`.
+- **WHEN** `prewarmOnToolTurnOnly` is `true`
+- **THEN** `beforeCall()` SHALL skip blind speculative prewarm in `[prewarmRatio, compactRatio)` on terminal/non-tool turns, and `agentLoop` SHALL invoke `scheduler.maybePrewarm(messages, contextOptions)` right after tool results are pushed on a `tool_calls` turn (skipping L2 prewarm if L1 masking will immediately modify the prefix on the next turn).
+- **WHEN** `fallbackPolicy` is `"sync_llm"` and a prewarmed draft overshoots `compactRatio` or fails at `>= compactRatio`
+- **THEN** `PreemptiveCompaction` SHALL synchronously invoke `opts.compactor` on the fresh `safeSplit` for higher fidelity, falling back to `deterministicSixElementSummarize` if `opts.compactor` throws or returns empty.

@@ -8,7 +8,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import type { AgentMessage, CompactionMode, LLMProvider, PreemptiveCompactionConfig, ToolDef, WireToolDef } from "./types.js";
+import type { AgentMessage, CompactionMode, LLMProvider, ObservationMaskingConfig, PreemptiveCompactionConfig, ToolDef, WireToolDef } from "./types.js";
 
 // 前缀漂移显式异常：一旦第 2 轮起前缀 sha256 变化即快速暴露，避免线上静默丢失 70%+ 的 KV-Cache 命中率
 export class PrefixDriftError extends Error {
@@ -128,6 +128,7 @@ export interface TransformContextOptions {
 
 export interface TransformContextAsyncOptions extends TransformContextOptions {
   compactor?: CompactionSummarizer;
+  observationMasking?: ObservationMaskingConfig;
   signal?: AbortSignal;
 }
 
@@ -137,11 +138,31 @@ export interface TransformContextResult {
   droppedCount: number;
   estimatedTokensBefore: number;
   summary: string;
-  mode?: "preemptive-swap" | "standard";
+  mode?: "preemptive-swap" | "standard" | "observation-masking";
   compactionMode?: CompactionMode;
   waitMs?: number;
   compactionStallMs?: number;
   prewarmTriggered?: boolean;
+  maskedCount?: number;
+  maskedToolCallIds?: string[];
+}
+
+export interface MaskStaleToolResultsOptions {
+  systemPrompt?: string;
+  contextWindowTokens?: number;
+  triggerRatio?: number;
+  keepRecentToolResults?: number;
+  minCharsToMask?: number;
+  force?: boolean;
+}
+
+export interface MaskStaleToolResultsResult {
+  messages: AgentMessage[];
+  masked: boolean;
+  maskedCount: number;
+  maskedToolCallIds: string[];
+  estimatedTokensBefore: number;
+  estimatedTokensAfter: number;
 }
 
 // 默认零成本结构化摘要（保留同步 transformContext 原有格式，确保 v1 单测与默认行为 100% 兼容）
@@ -470,13 +491,178 @@ export function transformContext(messages: AgentMessage[], opts: TransformContex
   return { messages: mergeCompactedTail(summary, messages.slice(split)), compacted: true, droppedCount: split, estimatedTokensBefore, summary };
 }
 
-// 异步可插拔整块压缩：复用相同的 75% 门禁、tool 原子对边界保护与相邻 user 合并；未注入 compactor 时零成本回退默认 summarizeBlock
+function buildSafeToolPreview(raw: string, maxChars = 120): string {
+  const collapsed = raw.replace(/\s+/g, " ").trim().replace(/"/g, "'");
+  if (collapsed.length <= maxChars) return collapsed;
+  return `${collapsed.slice(0, Math.max(0, maxChars - 3)).trimEnd()}...`;
+}
+
+// L1 零成本观察遮蔽（Observation Masking / Tool Result Clearing）：
+// 仅替换过期的大体积 tool_result 正文，永不删除消息、永不改写 tool_call_id/name、永不遮蔽 synthetic/HITL 拒绝/短输出，并保留 .tmp 落盘指针与 1 行安全预览
+export function maskStaleToolResults(
+  messages: AgentMessage[],
+  opts: MaskStaleToolResultsOptions = {},
+): MaskStaleToolResultsResult {
+  const contextWindowTokens = opts.contextWindowTokens ?? 32_000;
+  const triggerRatio = opts.triggerRatio ?? 0.60;
+  if (!(triggerRatio > 0 && triggerRatio <= 1)) {
+    throw new Error("Expected 0 < triggerRatio <= 1");
+  }
+  const keepRecentToolResults = Math.max(0, Math.floor(opts.keepRecentToolResults ?? 2));
+  const minCharsToMask = Math.max(1, Math.floor(opts.minCharsToMask ?? 400));
+  const estimatedTokensBefore = estimateTokens(messages, opts.systemPrompt);
+  if (!opts.force && estimatedTokensBefore / contextWindowTokens < triggerRatio) {
+    return {
+      messages,
+      masked: false,
+      maskedCount: 0,
+      maskedToolCallIds: [],
+      estimatedTokensBefore,
+      estimatedTokensAfter: estimatedTokensBefore,
+    };
+  }
+
+  const toolIndices: number[] = [];
+  for (let i = 0; i < messages.length; i++) {
+    if (messages[i]!.role === "tool") toolIndices.push(i);
+  }
+  const eligibleEnd = Math.max(0, toolIndices.length - keepRecentToolResults);
+  if (eligibleEnd === 0) {
+    return {
+      messages,
+      masked: false,
+      maskedCount: 0,
+      maskedToolCallIds: [],
+      estimatedTokensBefore,
+      estimatedTokensAfter: estimatedTokensBefore,
+    };
+  }
+  const eligible = new Set<number>(toolIndices.slice(0, eligibleEnd));
+  const maskedToolCallIds: string[] = [];
+
+  const nextMessages: AgentMessage[] = messages.map((msg, idx) => {
+    if (!eligible.has(idx) || msg.role !== "tool") return msg;
+    if (msg.synthetic === true) return msg;
+    const raw = msg.content;
+    if (!raw || raw.length < minCharsToMask) return msg;
+    if (raw.startsWith("[masked tool_result:")) return msg;
+    if (raw.includes("blocked by PreToolHook")) return msg;
+
+    const toolLabel = msg.name || "tool";
+    const rawLen = raw.length;
+    const offloadPaths = extractOffloadLogPaths([raw]);
+    const replacement = offloadPaths.length > 0
+      ? `[masked tool_result: ${toolLabel} (${rawLen} chars cleared; full output offloaded at ${offloadPaths.join(", ")}; use read_file if needed)]`
+      : `[masked tool_result: ${toolLabel} (${rawLen} chars cleared to preserve context budget; preview: "${buildSafeToolPreview(raw, 120)}"; re-read if needed)]`;
+    if (Buffer.byteLength(replacement, "utf8") >= Buffer.byteLength(raw, "utf8")) return msg;
+
+    maskedToolCallIds.push(msg.tool_call_id ?? `tool_idx_${idx}`);
+    return { ...msg, content: replacement };
+  });
+
+  if (!maskedToolCallIds.length) {
+    return {
+      messages,
+      masked: false,
+      maskedCount: 0,
+      maskedToolCallIds: [],
+      estimatedTokensBefore,
+      estimatedTokensAfter: estimatedTokensBefore,
+    };
+  }
+
+  const estimatedTokensAfter = estimateTokens(nextMessages, opts.systemPrompt);
+  if (estimatedTokensAfter >= estimatedTokensBefore) {
+    return {
+      messages,
+      masked: false,
+      maskedCount: 0,
+      maskedToolCallIds: [],
+      estimatedTokensBefore,
+      estimatedTokensAfter: estimatedTokensBefore,
+    };
+  }
+
+  return {
+    messages: nextMessages,
+    masked: true,
+    maskedCount: maskedToolCallIds.length,
+    maskedToolCallIds,
+    estimatedTokensBefore,
+    estimatedTokensAfter,
+  };
+}
+
+function formatObservationMaskingSummary(maskedCount: number, before: number, after: number): string {
+  return `[observation_masking: masked ${maskedCount} stale tool result(s); tokens ${before} -> ${after}]`;
+}
+
+// 异步可插拔整块压缩：复用相同的 75% 门禁、tool 原子对边界保护与相邻 user 合并；支持可选 L1 Observation Masking；未注入 compactor 时零成本回退默认 summarizeBlock
 export async function transformContextAsync(messages: AgentMessage[], opts: TransformContextAsyncOptions = {}): Promise<TransformContextResult> {
-  const { estimatedTokensBefore, split } = findCompactionSplit(messages, opts);
-  if (split === 0) return { messages, compacted: false, droppedCount: 0, estimatedTokensBefore, summary: "" };
   const started = performance.now();
-  const dropped = messages.slice(0, split);
-  const tail = messages.slice(split);
+  const windowTokens = opts.contextWindowTokens ?? 32_000;
+  const compactThreshold = opts.compactThreshold ?? 0.75;
+  const initialTokens = estimateTokens(messages, opts.systemPrompt);
+  let workingMessages = messages;
+  let l1MaskedCount = 0;
+  let l1MaskedToolCallIds: string[] = [];
+
+  if (opts.observationMasking?.enabled) {
+    const maskTrigger = opts.observationMasking.triggerRatio ?? 0.60;
+    const maskRes = maskStaleToolResults(workingMessages, {
+      systemPrompt: opts.systemPrompt,
+      contextWindowTokens: windowTokens,
+      triggerRatio: maskTrigger,
+      keepRecentToolResults: opts.observationMasking.keepRecentToolResults,
+      minCharsToMask: opts.observationMasking.minCharsToMask,
+    });
+    if (maskRes.masked) {
+      workingMessages = maskRes.messages;
+      l1MaskedCount = maskRes.maskedCount;
+      l1MaskedToolCallIds = maskRes.maskedToolCallIds;
+      if (maskRes.estimatedTokensAfter <= windowTokens * compactThreshold) {
+        const compactionStallMs = Math.max(0, Number((performance.now() - started).toFixed(2)));
+        return {
+          messages: workingMessages,
+          compacted: true,
+          droppedCount: 0,
+          estimatedTokensBefore: initialTokens,
+          summary: formatObservationMaskingSummary(l1MaskedCount, initialTokens, maskRes.estimatedTokensAfter),
+          mode: "observation-masking",
+          compactionMode: "observation_masking",
+          waitMs: Math.round(compactionStallMs),
+          compactionStallMs,
+          prewarmTriggered: false,
+          maskedCount: l1MaskedCount,
+          maskedToolCallIds: l1MaskedToolCallIds,
+        };
+      }
+    }
+  }
+
+  const { estimatedTokensBefore, split } = findCompactionSplit(workingMessages, opts);
+  if (split === 0) {
+    if (l1MaskedCount > 0) {
+      const compactionStallMs = Math.max(0, Number((performance.now() - started).toFixed(2)));
+      return {
+        messages: workingMessages,
+        compacted: true,
+        droppedCount: 0,
+        estimatedTokensBefore: initialTokens,
+        summary: formatObservationMaskingSummary(l1MaskedCount, initialTokens, estimatedTokensBefore),
+        mode: "observation-masking",
+        compactionMode: "observation_masking",
+        waitMs: Math.round(compactionStallMs),
+        compactionStallMs,
+        prewarmTriggered: false,
+        maskedCount: l1MaskedCount,
+        maskedToolCallIds: l1MaskedToolCallIds,
+      };
+    }
+    return { messages, compacted: false, droppedCount: 0, estimatedTokensBefore: initialTokens, summary: "" };
+  }
+  const dropped = workingMessages.slice(0, split);
+  const tail = workingMessages.slice(split);
 
   if (!opts.compactor) {
     const summary = summarizeBlock(dropped);
@@ -485,30 +671,51 @@ export async function transformContextAsync(messages: AgentMessage[], opts: Tran
       messages: mergeCompactedTail(summary, tail),
       compacted: true,
       droppedCount: split,
-      estimatedTokensBefore,
+      estimatedTokensBefore: initialTokens,
       summary,
       mode: "standard",
       compactionMode: "sync_blocking",
       waitMs: Math.round(compactionStallMs),
       compactionStallMs,
       prewarmTriggered: false,
+      ...(l1MaskedCount > 0 ? { maskedCount: l1MaskedCount, maskedToolCallIds: l1MaskedToolCallIds } : {}),
     };
   }
 
   const summary = await summarizePrefix(dropped, opts.compactor, opts.signal);
-  if (!summary) return { messages, compacted: false, droppedCount: 0, estimatedTokensBefore, summary: "" };
+  if (!summary) {
+    if (l1MaskedCount > 0) {
+      const compactionStallMs = Math.max(0, Number((performance.now() - started).toFixed(2)));
+      return {
+        messages: workingMessages,
+        compacted: true,
+        droppedCount: 0,
+        estimatedTokensBefore: initialTokens,
+        summary: formatObservationMaskingSummary(l1MaskedCount, initialTokens, estimatedTokensBefore),
+        mode: "observation-masking",
+        compactionMode: "observation_masking",
+        waitMs: Math.round(compactionStallMs),
+        compactionStallMs,
+        prewarmTriggered: false,
+        maskedCount: l1MaskedCount,
+        maskedToolCallIds: l1MaskedToolCallIds,
+      };
+    }
+    return { messages, compacted: false, droppedCount: 0, estimatedTokensBefore: initialTokens, summary: "" };
+  }
   const compactionStallMs = Math.max(0, Number((performance.now() - started).toFixed(2)));
   return {
     messages: mergeCompactedTail(summary, tail),
     compacted: true,
     droppedCount: split,
-    estimatedTokensBefore,
+    estimatedTokensBefore: initialTokens,
     summary,
     mode: "standard",
     compactionMode: "sync_blocking",
     waitMs: Math.round(compactionStallMs),
     compactionStallMs,
     prewarmTriggered: false,
+    ...(l1MaskedCount > 0 ? { maskedCount: l1MaskedCount, maskedToolCallIds: l1MaskedToolCallIds } : {}),
   };
 }
 
@@ -561,13 +768,17 @@ function installSummary(summary: string, tail: AgentMessage[]): AgentMessage[] {
   return merged;
 }
 
-type ScheduledResult = TransformContextResult & { mode?: "preemptive-swap" | "standard"; waitMs?: number };
+type ScheduledResult = TransformContextResult & { mode?: "preemptive-swap" | "standard" | "observation-masking"; waitMs?: number };
 
 /** One loop owns one draft. Appending new turns never invalidates its captured prefix. */
 export class PreemptiveCompaction {
   private draft?: CompactionDraft;
   readonly prewarmRatio: number;
   readonly compactRatio: number;
+  readonly observationMasking?: ObservationMaskingConfig;
+  readonly minDroppableRatio: number;
+  readonly prewarmOnToolTurnOnly: boolean;
+  readonly fallbackPolicy: "deterministic" | "sync_llm";
 
   constructor(config: PreemptiveCompactionConfig) {
     this.prewarmRatio = config.prewarmRatio ?? 0.60;
@@ -575,11 +786,27 @@ export class PreemptiveCompaction {
     if (!(this.prewarmRatio > 0 && this.prewarmRatio < this.compactRatio && this.compactRatio <= 1)) {
       throw new Error("Expected 0 < prewarmRatio < compactRatio <= 1");
     }
+    this.observationMasking = config.observationMasking;
+    if (this.observationMasking?.triggerRatio !== undefined && !(this.observationMasking.triggerRatio > 0 && this.observationMasking.triggerRatio <= 1)) {
+      throw new Error("Expected 0 < observationMasking.triggerRatio <= 1");
+    }
+    this.minDroppableRatio = config.minDroppableRatio ?? 0;
+    if (!(this.minDroppableRatio >= 0 && this.minDroppableRatio < 1)) {
+      throw new Error("Expected 0 <= minDroppableRatio < 1");
+    }
+    this.prewarmOnToolTurnOnly = config.prewarmOnToolTurnOnly ?? false;
+    this.fallbackPolicy = config.fallbackPolicy ?? "deterministic";
   }
 
   dispose(): void {
     this.draft?.controller.abort();
     this.draft = undefined;
+  }
+
+  private canStartPrewarm(messages: AgentMessage[], split: number, estimatedTokensBefore: number): boolean {
+    if (!split || estimatedTokensBefore <= 0) return false;
+    if (this.minDroppableRatio <= 0) return true;
+    return estimateTokens(messages.slice(0, split)) / estimatedTokensBefore >= this.minDroppableRatio;
   }
 
   private start(messages: AgentMessage[], splitIndex: number, opts: TransformContextAsyncOptions): CompactionDraft {
@@ -597,22 +824,122 @@ export class PreemptiveCompaction {
     return { controller, splitIndex, prefix, summary };
   }
 
-  async beforeCall(messages: AgentMessage[], opts: TransformContextAsyncOptions): Promise<ScheduledResult> {
+  // Invoked by agentLoop right after tool results are pushed on a tool_calls turn (when another LLM turn is guaranteed).
+  maybePrewarm(messages: AgentMessage[], opts: TransformContextAsyncOptions): boolean {
+    if (opts.signal?.aborted) { this.dispose(); return false; }
+    if (this.draft && !matchesDraft(messages, this.draft)) this.dispose();
+    if (this.draft) return false;
+    const windowTokens = opts.contextWindowTokens ?? 32_000;
     const estimatedTokensBefore = estimateTokens(messages, opts.systemPrompt);
-    const unchanged = { messages, compacted: false, droppedCount: 0, estimatedTokensBefore, summary: "" };
+    const ratio = estimatedTokensBefore / windowTokens;
+    if (ratio < this.prewarmRatio || ratio >= this.compactRatio) return false;
+
+    // If L1 masking is enabled and will mask stale tool outputs on the upcoming beforeCall(),
+    // skip starting an L2 draft on the unmasked prefix (which would immediately be invalidated).
+    const maskCfg = opts.observationMasking ?? this.observationMasking;
+    if (maskCfg?.enabled) {
+      const maskTrigger = maskCfg.triggerRatio ?? 0.60;
+      if (ratio >= maskTrigger) {
+        const preview = maskStaleToolResults(messages, {
+          systemPrompt: opts.systemPrompt,
+          contextWindowTokens: windowTokens,
+          triggerRatio: maskTrigger,
+          keepRecentToolResults: maskCfg.keepRecentToolResults,
+          minCharsToMask: maskCfg.minCharsToMask,
+        });
+        if (preview.masked) return false;
+      }
+    }
+
+    const split = safeSplit(messages, opts.keepRecentMessages);
+    if (!this.canStartPrewarm(messages, split, estimatedTokensBefore)) return false;
+    this.draft = this.start(messages, split, opts);
+    return true;
+  }
+
+  async beforeCall(messages: AgentMessage[], opts: TransformContextAsyncOptions): Promise<ScheduledResult> {
+    const windowTokens = opts.contextWindowTokens ?? 32_000;
+    const estimatedTokensBefore = estimateTokens(messages, opts.systemPrompt);
+    const unchanged: ScheduledResult = { messages, compacted: false, droppedCount: 0, estimatedTokensBefore, summary: "" };
     if (opts.signal?.aborted) { this.dispose(); return unchanged; }
     if (this.draft && !matchesDraft(messages, this.draft)) this.dispose();
-    const ratio = estimatedTokensBefore / (opts.contextWindowTokens ?? 32_000);
+
+    const started = performance.now();
+    let workingMessages = messages;
+    let workingTokens = estimatedTokensBefore;
+    let ratio = workingTokens / windowTokens;
+    let l1MaskedCount = 0;
+    let l1MaskedToolCallIds: string[] = [];
+
+    const makeMaskResult = (): ScheduledResult => {
+      const compactionStallMs = Math.max(0, Number((performance.now() - started).toFixed(2)));
+      return {
+        messages: workingMessages,
+        compacted: true,
+        droppedCount: 0,
+        estimatedTokensBefore,
+        summary: formatObservationMaskingSummary(l1MaskedCount, estimatedTokensBefore, workingTokens),
+        mode: "observation-masking",
+        compactionMode: "observation_masking",
+        waitMs: Math.round(compactionStallMs),
+        compactionStallMs,
+        prewarmTriggered: false,
+        maskedCount: l1MaskedCount,
+        maskedToolCallIds: l1MaskedToolCallIds,
+      };
+    };
+
+    // Stage L1: Zero-cost deterministic Observation Masking (Tool Result Clearing)
+    const maskCfg = opts.observationMasking ?? this.observationMasking;
+    if (maskCfg?.enabled) {
+      const maskTrigger = maskCfg.triggerRatio ?? 0.60;
+      if (ratio >= maskTrigger) {
+        const maskRes = maskStaleToolResults(workingMessages, {
+          systemPrompt: opts.systemPrompt,
+          contextWindowTokens: windowTokens,
+          triggerRatio: maskTrigger,
+          keepRecentToolResults: maskCfg.keepRecentToolResults,
+          minCharsToMask: maskCfg.minCharsToMask,
+        });
+        if (maskRes.masked) {
+          workingMessages = maskRes.messages;
+          workingTokens = maskRes.estimatedTokensAfter;
+          ratio = workingTokens / windowTokens;
+          l1MaskedCount = maskRes.maskedCount;
+          l1MaskedToolCallIds = maskRes.maskedToolCallIds;
+          if (this.draft && !matchesDraft(workingMessages, this.draft)) this.dispose();
+          if (ratio < this.compactRatio) {
+            if (ratio >= this.prewarmRatio && !this.draft && (!this.prewarmOnToolTurnOnly || workingMessages.at(-1)?.role === "tool")) {
+              const split = safeSplit(workingMessages, opts.keepRecentMessages);
+              if (this.canStartPrewarm(workingMessages, split, workingTokens)) {
+                this.draft = this.start(workingMessages, split, opts);
+              }
+            }
+            return makeMaskResult();
+          }
+        }
+      }
+    }
+
+    // Stage L2: Pre-emptive Background Compaction & Atomic Swap
     if (ratio < this.prewarmRatio) return unchanged;
 
     const prewarmed = !!this.draft;
-    const started = performance.now();
-    if (!this.draft) {
-      const split = safeSplit(messages, opts.keepRecentMessages);
-      if (!split) return unchanged;
-      this.draft = this.start(messages, split, opts);
+    if (ratio < this.compactRatio) {
+      if (!this.draft && !this.prewarmOnToolTurnOnly) {
+        const split = safeSplit(workingMessages, opts.keepRecentMessages);
+        if (this.canStartPrewarm(workingMessages, split, workingTokens)) {
+          this.draft = this.start(workingMessages, split, opts);
+        }
+      }
+      return unchanged;
     }
-    if (ratio < this.compactRatio) return unchanged;
+
+    if (!this.draft) {
+      const split = safeSplit(workingMessages, opts.keepRecentMessages);
+      if (!split) return l1MaskedCount > 0 ? makeMaskResult() : unchanged;
+      this.draft = this.start(workingMessages, split, opts);
+    }
 
     const draft = this.draft;
     let summary = await draft.summary;
@@ -620,16 +947,27 @@ export class PreemptiveCompaction {
     if (opts.signal?.aborted) return unchanged;
     let split = draft.splitIndex;
     let mode: ScheduledResult["mode"] = prewarmed ? "preemptive-swap" : "standard";
-    let candidate = summary && matchesDraft(messages, draft) ? installSummary(summary, messages.slice(split)) : undefined;
-    // A valid early prefix may leave too much newer history to fit. Recompute the
-    // whole-block boundary once and avoid a second network request.
-    if (!summary || !candidate || (prewarmed && estimateTokens(candidate, opts.systemPrompt) / (opts.contextWindowTokens ?? 32_000) >= this.compactRatio)) {
+    let candidate = summary && matchesDraft(workingMessages, draft) ? installSummary(summary, workingMessages.slice(split)) : undefined;
+    // A valid early prefix may leave too much newer history to fit (M2 overshoot), or prewarm may have failed.
+    if (!summary || !candidate || (prewarmed && estimateTokens(candidate, opts.systemPrompt) / windowTokens >= this.compactRatio)) {
       mode = "standard";
-      split = safeSplit(messages, opts.keepRecentMessages);
-      if (!split) return unchanged;
-      summary = await summarizePrefix(messages.slice(0, split), deterministicSixElementSummarize, opts.signal, true);
-      if (!summary || opts.signal?.aborted) return unchanged;
-      candidate = installSummary(summary, messages.slice(split));
+      split = safeSplit(workingMessages, opts.keepRecentMessages);
+      if (!split) return l1MaskedCount > 0 ? makeMaskResult() : unchanged;
+      summary = undefined;
+      if (prewarmed && this.fallbackPolicy === "sync_llm" && opts.compactor) {
+        try {
+          const syncWork = summarizePrefix(workingMessages.slice(0, split), opts.compactor, opts.signal, true);
+          summary = await (opts.signal ? withAbort(syncWork, opts.signal) : syncWork);
+        } catch {
+          summary = undefined;
+        }
+        if (opts.signal?.aborted) return unchanged;
+      }
+      if (!summary) {
+        summary = await summarizePrefix(workingMessages.slice(0, split), deterministicSixElementSummarize, opts.signal, true);
+        if (!summary || opts.signal?.aborted) return unchanged;
+      }
+      candidate = installSummary(summary, workingMessages.slice(split));
     }
     const compactionStallMs = Math.max(0, Number((performance.now() - started).toFixed(2)));
     const waitMs = Math.round(compactionStallMs);
@@ -637,6 +975,7 @@ export class PreemptiveCompaction {
     return {
       messages: candidate, compacted: true,
       droppedCount: split, estimatedTokensBefore, summary, mode, compactionMode, waitMs, compactionStallMs, prewarmTriggered: prewarmed,
+      ...(l1MaskedCount > 0 ? { maskedCount: l1MaskedCount, maskedToolCallIds: l1MaskedToolCallIds } : {}),
     };
   }
 }

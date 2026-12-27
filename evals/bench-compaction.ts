@@ -30,9 +30,18 @@ export const BENCH_CONFIG = {
   mockCompactorDelayMs: 150,
   mockStage2ToolTurnDelayMs: 40,
   mockStage2ReplyTurnDelayMs: 190,
+  p2ObservationMasking: {
+    enabled: true,
+    triggerRatio: 0.60,
+    keepRecentToolResults: 1,
+    minCharsToMask: 3000,
+  },
+  p2MinDroppableRatio: 0.30,
+  p2PrewarmOnToolTurnOnly: true,
+  p2FallbackPolicy: "sync_llm" as const,
 } as const;
 
-export type BenchGroup = "sync" | "preemptive";
+export type BenchGroup = "sync" | "preemptive" | "two_stage";
 
 const BinaryRubricItemSchema = z.object({
   reason: z.string().min(4),
@@ -65,12 +74,13 @@ export interface CompactionCodeGrade {
 
 export interface CompactionEventTelemetry {
   compactionMode: CompactionMode | "unknown";
-  legacyMode: "preemptive-swap" | "standard" | "unknown";
-  summaryMode: "llm-iterative" | "deterministic-fallback" | "custom" | "unknown";
+  legacyMode: "preemptive-swap" | "standard" | "observation-masking" | "unknown";
+  summaryMode: "llm-iterative" | "deterministic-fallback" | "observation-masking" | "custom" | "unknown";
   prewarmTriggered: boolean;
   compactionStallMs: number;
   waitMs: number;
   droppedCount: number;
+  maskedCount: number;
   estimatedTokensBefore: number;
 }
 
@@ -87,6 +97,7 @@ export interface BenchTrialRecord {
   compactions: CompactionEventTelemetry[];
   primaryStallMs: number;
   totalStallMs: number;
+  observationMaskingHit: boolean;
   prewarmSwapHit: boolean;
   llmIterativeCompactionHit: boolean;
   compactorCalls: number;
@@ -507,7 +518,10 @@ function createMockMainProvider(
   ]);
 }
 
-function parseSummaryMode(summary: string): CompactionEventTelemetry["summaryMode"] {
+function parseSummaryMode(summary: string, compactionMode?: CompactionMode): CompactionEventTelemetry["summaryMode"] {
+  if (compactionMode === "observation_masking" || summary.startsWith("[observation_masking:")) {
+    return "observation-masking";
+  }
   const m = /\bmode="(llm-iterative|deterministic-fallback|custom)"/.exec(summary);
   return (m?.[1] as CompactionEventTelemetry["summaryMode"]) ?? "unknown";
 }
@@ -690,7 +704,17 @@ export async function runCompactionBenchTrial(opts: {
       compactor,
       preemptiveCompaction: opts.group === "preemptive"
         ? { enabled: true, prewarmRatio: BENCH_CONFIG.prewarmRatio, compactRatio: BENCH_CONFIG.compactRatio }
-        : { enabled: false },
+        : opts.group === "two_stage"
+          ? {
+            enabled: true,
+            prewarmRatio: BENCH_CONFIG.prewarmRatio,
+            compactRatio: BENCH_CONFIG.compactRatio,
+            observationMasking: { ...BENCH_CONFIG.p2ObservationMasking },
+            minDroppableRatio: BENCH_CONFIG.p2MinDroppableRatio,
+            prewarmOnToolTurnOnly: BENCH_CONFIG.p2PrewarmOnToolTurnOnly,
+            fallbackPolicy: BENCH_CONFIG.p2FallbackPolicy,
+          }
+          : { enabled: false },
       preToolHook: ({ highRisk }) => highRisk ? { allow: false, reason: "HITL denied in compaction benchmark" } : { allow: true },
       dequeueFollowUp: () => followUps.shift(),
       runtimeMetadata: () => ({ benchmark: "compaction", group: opts.group, trial: String(opts.trial) }),
@@ -701,13 +725,14 @@ export async function runCompactionBenchTrial(opts: {
     const metrics = session.getMetrics();
     const compactionEvents = events.filter((e) => e.type === "compaction");
     const compactions: CompactionEventTelemetry[] = compactionEvents.map((ev) => ({
-      compactionMode: ev.compactionMode ?? (ev.mode === "preemptive-swap" ? "preemptive_swap" : opts.group === "sync" ? "sync_blocking" : "sync_fallback"),
+      compactionMode: ev.compactionMode ?? (ev.mode === "preemptive-swap" ? "preemptive_swap" : ev.mode === "observation-masking" ? "observation_masking" : opts.group === "sync" ? "sync_blocking" : "sync_fallback"),
       legacyMode: ev.mode ?? "unknown",
-      summaryMode: parseSummaryMode(ev.summary),
+      summaryMode: parseSummaryMode(ev.summary, ev.compactionMode),
       prewarmTriggered: Boolean(ev.prewarmTriggered),
       compactionStallMs: ev.compactionStallMs ?? ev.waitMs ?? 0,
       waitMs: ev.waitMs ?? Math.round(ev.compactionStallMs ?? 0),
       droppedCount: ev.droppedCount,
+      maskedCount: ev.maskedCount ?? 0,
       estimatedTokensBefore: ev.estimatedTokensBefore,
     }));
 
@@ -748,6 +773,7 @@ export async function runCompactionBenchTrial(opts: {
 
     const primaryStallMs = compactions[0]?.compactionStallMs ?? 0;
     const totalStallMs = Number(compactions.reduce((sum, c) => sum + c.compactionStallMs, 0).toFixed(2));
+    const observationMaskingHit = compactions.some((c) => c.compactionMode === "observation_masking");
     const prewarmSwapHit = compactions.some((c) => c.compactionMode === "preemptive_swap");
     const llmIterativeCompactionHit = compactions.some((c) => c.summaryMode === "llm-iterative");
 
@@ -764,6 +790,7 @@ export async function runCompactionBenchTrial(opts: {
       compactions,
       primaryStallMs,
       totalStallMs,
+      observationMaskingHit,
       prewarmSwapHit,
       llmIterativeCompactionHit,
       compactorCalls: compactorMeter.calls,
@@ -786,9 +813,17 @@ export interface GroupSummary {
   group: BenchGroup;
   trials: number;
   compactionTriggered: number;
+  totalCompactionEvents: number;
+  observationMaskingHits: number;
+  observationMaskingEvents: number;
   prewarmSwapHits: number;
+  preemptiveSwapEvents: number;
+  syncFallbackEvents: number;
+  syncBlockingEvents: number;
   llmIterativeHits: number;
   deterministicFallbackHits: number;
+  firstStallMeanMs: number;
+  firstStallMaxMs: number;
   stallMeanMs: number;
   stallMaxMs: number;
   stallP95Ms: number;
@@ -809,6 +844,7 @@ export interface GroupSummary {
 
 export function summarizeGroup(group: BenchGroup, records: BenchTrialRecord[]): GroupSummary {
   const n = records.length;
+  const firstStalls = records.map((r) => r.primaryStallMs);
   const stalls = records.map((r) => r.totalStallMs);
   const mean = (vals: number[]) => (vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : 0);
   const agentPrompt = records.reduce((s, r) => s + r.agentUsage.promptTokens, 0);
@@ -818,9 +854,17 @@ export function summarizeGroup(group: BenchGroup, records: BenchTrialRecord[]): 
     group,
     trials: n,
     compactionTriggered: records.filter((r) => r.compacted).length,
+    totalCompactionEvents: allCompactions.length,
+    observationMaskingHits: records.filter((r) => r.observationMaskingHit).length,
+    observationMaskingEvents: allCompactions.filter((c) => c.compactionMode === "observation_masking").length,
     prewarmSwapHits: records.filter((r) => r.prewarmSwapHit).length,
+    preemptiveSwapEvents: allCompactions.filter((c) => c.compactionMode === "preemptive_swap").length,
+    syncFallbackEvents: allCompactions.filter((c) => c.compactionMode === "sync_fallback").length,
+    syncBlockingEvents: allCompactions.filter((c) => c.compactionMode === "sync_blocking").length,
     llmIterativeHits: allCompactions.filter((c) => c.summaryMode === "llm-iterative").length,
     deterministicFallbackHits: allCompactions.filter((c) => c.summaryMode === "deterministic-fallback").length,
+    firstStallMeanMs: Number(mean(firstStalls).toFixed(2)),
+    firstStallMaxMs: firstStalls.length ? Math.max(...firstStalls) : 0,
     stallMeanMs: Number(mean(stalls).toFixed(2)),
     stallMaxMs: stalls.length ? Math.max(...stalls) : 0,
     stallP95Ms: computePercentile(stalls, 95),
@@ -845,26 +889,41 @@ function getGitRevision(): string {
   catch { return "unknown"; }
 }
 
-function formatComparisonTable(sync: GroupSummary, pre: GroupSummary, k: number): string {
-  const stallDeltaPct = sync.stallMeanMs > 0
-    ? `${(((pre.stallMeanMs - sync.stallMeanMs) / sync.stallMeanMs) * 100).toFixed(1)}%`
-    : "n/a";
-  const tokenDelta = pre.totalTokensMean - sync.totalTokensMean;
-  const tokenDeltaSign = tokenDelta >= 0 ? `+${tokenDelta}` : `${tokenDelta}`;
+function formatPctDelta(base: number, cur: number): string {
+  if (base <= 0) return "n/a";
+  const pct = ((cur - base) / base) * 100;
+  return `${pct >= 0 ? "+" : ""}${pct.toFixed(1)}%`;
+}
+
+function formatSignedInt(delta: number): string {
+  return delta >= 0 ? `+${delta}` : `${delta}`;
+}
+
+function formatModesBreakdown(g: GroupSummary): string {
+  return `mask=${g.observationMaskingEvents} · swap=${g.preemptiveSwapEvents} · fallback=${g.syncFallbackEvents} · sync=${g.syncBlockingEvents}`;
+}
+
+function formatGroupLabel(group: BenchGroup): string {
+  if (group === "sync") return "S · Sync 75%";
+  if (group === "preemptive") return "P1 · Naive 60/75";
+  return "P2 · Two-Stage";
+}
+
+function formatComparisonTable(sync: GroupSummary, p1: GroupSummary, p2: GroupSummary, k: number): string {
   return [
-    `| Metric | Group S · Sync 75% Blocking | Group P · 60%/75% Pre-emptive |`,
-    `| --- | ---: | ---: |`,
-    `| Compaction Triggered | ${sync.compactionTriggered}/${k} | ${pre.compactionTriggered}/${k} |`,
-    `| Prewarm Swap Hit | ${sync.prewarmSwapHits}/${k} | ${pre.prewarmSwapHits}/${k} |`,
-    `| Compactor Mode (\`llm-iterative\` / fallback) | ${sync.llmIterativeHits} / ${sync.deterministicFallbackHits} | ${pre.llmIterativeHits} / ${pre.deterministicFallbackHits} |`,
-    `| Turn-Boundary Stall Latency — Mean | **${sync.stallMeanMs} ms** | **${pre.stallMeanMs} ms** (${stallDeltaPct}) |`,
-    `| Turn-Boundary Stall Latency — Max / P95 | ${sync.stallMaxMs} ms / ${sync.stallP95Ms} ms | ${pre.stallMaxMs} ms / ${pre.stallP95Ms} ms |`,
-    `| Total End-to-End Duration — Mean | ${sync.durationMeanMs} ms | ${pre.durationMeanMs} ms |`,
-    `| Prefix Drift Count | ${sync.prefixDriftTotal} | ${pre.prefixDriftTotal} |`,
-    `| Fact Recall (Code \`pass^${k}\`) | ${sync.codePassAllK ? "PASS" : "FAIL"} (${sync.codePassCount}/${k}) | ${pre.codePassAllK ? "PASS" : "FAIL"} (${pre.codePassCount}/${k}) |`,
-    `| Judge Recall / Grounding | ${sync.judgeRecallCount}/${k} · ${sync.judgeGroundingCount}/${k} | ${pre.judgeRecallCount}/${k} · ${pre.judgeGroundingCount}/${k} |`,
-    `| Total Tokens — Mean (Agent + Compactor) | ${sync.totalTokensMean} (${sync.agentTokensMean} + ${sync.compactorTokensMean}) | ${pre.totalTokensMean} (${pre.agentTokensMean} + ${pre.compactorTokensMean}, Δ ${tokenDeltaSign}) |`,
-    `| Agent KV-Cache Hit Rate | ${sync.agentCacheRatePct.toFixed(1)}% | ${pre.agentCacheRatePct.toFixed(1)}% |`,
+    `| Metric | Group S · Sync 75% | Group P1 · Naive 60/75 Prewarm | Group P2 · Two-Stage (L1 Mask + Smart L2) |`,
+    `| --- | ---: | ---: | ---: |`,
+    `| Compaction Triggered (Events) | ${sync.compactionTriggered}/${k} (${sync.totalCompactionEvents}) | ${p1.compactionTriggered}/${k} (${p1.totalCompactionEvents}) | ${p2.compactionTriggered}/${k} (${p2.totalCompactionEvents}) |`,
+    `| Modes (\`mask/swap/fallback/sync\`) | ${formatModesBreakdown(sync)} | ${formatModesBreakdown(p1)} | ${formatModesBreakdown(p2)} |`,
+    `| LLM Compactor Calls (\`llm\` / \`det\`) | ${sync.compactorCallsTotal} (${sync.llmIterativeHits} / ${sync.deterministicFallbackHits}) | ${p1.compactorCallsTotal} (${p1.llmIterativeHits} / ${p1.deterministicFallbackHits}) | ${p2.compactorCallsTotal} (${p2.llmIterativeHits} / ${p2.deterministicFallbackHits}) |`,
+    `| 1st-Boundary Stall — Mean / Max | **${sync.firstStallMeanMs} ms** / ${sync.firstStallMaxMs} ms | **${p1.firstStallMeanMs} ms** / ${p1.firstStallMaxMs} ms (${formatPctDelta(sync.firstStallMeanMs, p1.firstStallMeanMs)}) | **${p2.firstStallMeanMs} ms** / ${p2.firstStallMaxMs} ms (${formatPctDelta(sync.firstStallMeanMs, p2.firstStallMeanMs)}) |`,
+    `| Cumulative Stall — Mean / Max (P95) | **${sync.stallMeanMs} ms** / ${sync.stallMaxMs} ms (${sync.stallP95Ms} ms) | **${p1.stallMeanMs} ms** / ${p1.stallMaxMs} ms (${formatPctDelta(sync.stallMeanMs, p1.stallMeanMs)}) | **${p2.stallMeanMs} ms** / ${p2.stallMaxMs} ms (${formatPctDelta(sync.stallMeanMs, p2.stallMeanMs)}) |`,
+    `| Total End-to-End Duration — Mean | ${sync.durationMeanMs} ms | ${p1.durationMeanMs} ms (${formatPctDelta(sync.durationMeanMs, p1.durationMeanMs)}) | ${p2.durationMeanMs} ms (${formatPctDelta(sync.durationMeanMs, p2.durationMeanMs)}) |`,
+    `| Prefix Drift Count | ${sync.prefixDriftTotal} | ${p1.prefixDriftTotal} | ${p2.prefixDriftTotal} |`,
+    `| Fact Recall (Code \`pass^${k}\`) | ${sync.codePassAllK ? "PASS" : "FAIL"} (${sync.codePassCount}/${k}) | ${p1.codePassAllK ? "PASS" : "FAIL"} (${p1.codePassCount}/${k}) | ${p2.codePassAllK ? "PASS" : "FAIL"} (${p2.codePassCount}/${k}) |`,
+    `| Judge Recall / Grounding | ${sync.judgeRecallCount}/${k} · ${sync.judgeGroundingCount}/${k} | ${p1.judgeRecallCount}/${k} · ${p1.judgeGroundingCount}/${k} | ${p2.judgeRecallCount}/${k} · ${p2.judgeGroundingCount}/${k} |`,
+    `| Total Tokens — Mean (Agent + Comp, Δ vs S) | ${sync.totalTokensMean} (${sync.agentTokensMean} + ${sync.compactorTokensMean}) | ${p1.totalTokensMean} (${p1.agentTokensMean} + ${p1.compactorTokensMean}, Δ ${formatSignedInt(p1.totalTokensMean - sync.totalTokensMean)} / ${formatPctDelta(sync.totalTokensMean, p1.totalTokensMean)}) | ${p2.totalTokensMean} (${p2.agentTokensMean} + ${p2.compactorTokensMean}, Δ ${formatSignedInt(p2.totalTokensMean - sync.totalTokensMean)} / ${formatPctDelta(sync.totalTokensMean, p2.totalTokensMean)}) |`,
+    `| Agent KV-Cache Hit Rate | ${sync.agentCacheRatePct.toFixed(1)}% | ${p1.agentCacheRatePct.toFixed(1)}% | ${p2.agentCacheRatePct.toFixed(1)}% |`,
   ].join("\n");
 }
 
@@ -873,7 +932,7 @@ async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   if (argv.includes("--help")) {
     console.log("Usage: npm run bench:compaction -- [--mock|--live] [--k N]");
-    console.log("Controlled-variable benchmark: Group S (Sync 75% Blocking) vs Group P (60%/75% Pre-emptive Background Compaction).");
+    console.log("Controlled-variable 3-way benchmark: Group S (Sync 75%) vs Group P1 (Naive 60/75 Prewarm) vs Group P2 (Two-Stage: L1 Observation Masking + Smart L2 Prewarm).");
     return;
   }
 
@@ -933,10 +992,10 @@ async function main(): Promise<void> {
   console.log(`[bench:compaction] mode=${mode} | rev=${revision} | k=${k} | window=${BENCH_CONFIG.contextWindowTokens} | prewarm=${BENCH_CONFIG.prewarmRatio * 100}% | compact=${BENCH_CONFIG.compactRatio * 100}%`);
   console.log(`[bench:compaction] Agent=${agentModelLabel} | Compactor=${compactorModelLabel} | Judge=${judgeModelLabel}`);
 
-  // 交替顺序执行 (S#1, P#1, S#2, P#2, ...) 消除跨时段网络延迟漂移偏差
+  // 交替顺序执行 (S#1, P1#1, P2#1, S#2, P1#2, P2#2, ...) 消除跨时段网络延迟漂移偏差
   const records: BenchTrialRecord[] = [];
   for (let trial = 1; trial <= k; trial++) {
-    for (const group of ["sync", "preemptive"] as const) {
+    for (const group of ["sync", "preemptive", "two_stage"] as const) {
       const rec = await runCompactionBenchTrial({
         group,
         trial,
@@ -952,14 +1011,15 @@ async function main(): Promise<void> {
       const codeTag = rec.codeGrade.passed ? "PASS" : `FAIL(${rec.codeGrade.reasons.join(",")})`;
       const judgeTag = `${rec.judgeGrade.rubric.recall.score}/${rec.judgeGrade.rubric.grounding.score}`;
       console.log(
-        `  [${group.padEnd(10)} #${trial}] mode=${modeTag} stall=${rec.totalStallMs}ms e2e=${rec.durationMs}ms drift=${rec.prefixDriftCount} code=${codeTag} judge(R/G)=${judgeTag} tok=${rec.totalTokens}(agent=${rec.agentUsage.totalTokens}+comp=${rec.compactorUsage.totalTokens})`,
+        `  [${group.padEnd(10)} #${trial}] mode=${modeTag} 1st=${rec.primaryStallMs}ms total=${rec.totalStallMs}ms e2e=${rec.durationMs}ms drift=${rec.prefixDriftCount} code=${codeTag} judge(R/G)=${judgeTag} tok=${rec.totalTokens}(agent=${rec.agentUsage.totalTokens}+comp=${rec.compactorUsage.totalTokens})`,
       );
     }
   }
 
   const syncSummary = summarizeGroup("sync", records.filter((r) => r.group === "sync"));
-  const preSummary = summarizeGroup("preemptive", records.filter((r) => r.group === "preemptive"));
-  const tableMd = formatComparisonTable(syncSummary, preSummary, k);
+  const p1Summary = summarizeGroup("preemptive", records.filter((r) => r.group === "preemptive"));
+  const p2Summary = summarizeGroup("two_stage", records.filter((r) => r.group === "two_stage"));
+  const tableMd = formatComparisonTable(syncSummary, p1Summary, p2Summary, k);
 
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   const reportDir = path.join(REPO_ROOT, "evals/reports", `${stamp}-compaction-${mode}`);
@@ -970,9 +1030,11 @@ async function main(): Promise<void> {
 
   const perTrialRows = records.map((r) => {
     const modes = r.compactions.length
-      ? r.compactions.map((c) => `\`${c.compactionMode}\` / \`${c.summaryMode}\``).join(" → ")
+      ? r.compactions.map((c) => c.compactionMode === "observation_masking"
+        ? `\`observation_masking\` (masked ${c.maskedCount}, ${c.compactionStallMs}ms @ ${c.estimatedTokensBefore} tok)`
+        : `\`${c.compactionMode}\` / \`${c.summaryMode}\` (${c.compactionStallMs}ms, drop ${c.droppedCount} @ ${c.estimatedTokensBefore} tok)`).join(" → ")
       : "none";
-    return `| ${r.group === "sync" ? "S · Sync 75%" : "P · Pre-emptive"} | #${r.trial} | ${modes} | ${r.totalStallMs} ms | ${r.compactorCallDurationMs} ms | ${r.durationMs} ms | ${r.prefixDriftCount} | ${r.codeGrade.passed ? "PASS" : "FAIL"} | ${r.judgeGrade.rubric.recall.score}/${r.judgeGrade.rubric.grounding.score} | ${r.totalTokens} (${r.agentUsage.totalTokens}+${r.compactorUsage.totalTokens}) | ${r.reReadEarlyFilesPostCompaction ? "yes" : "no"} |`;
+    return `| ${formatGroupLabel(r.group)} | #${r.trial} | ${modes} | ${r.primaryStallMs} ms | ${r.totalStallMs} ms | ${r.compactorCallDurationMs} ms | ${r.durationMs} ms | ${r.prefixDriftCount} | ${r.codeGrade.passed ? "PASS" : "FAIL"} | ${r.judgeGrade.rubric.recall.score}/${r.judgeGrade.rubric.grounding.score} | ${r.totalTokens} (${r.agentUsage.totalTokens}+${r.compactorUsage.totalTokens}) | ${r.reReadEarlyFilesPostCompaction ? "yes" : "no"} |`;
   });
 
   const failures = records.filter((r) => !r.codeGrade.passed || !r.judgeGrade.passed);
@@ -981,20 +1043,21 @@ async function main(): Promise<void> {
     : ["- None — all trials passed deterministic fact-retention and Judge recall/grounding checks."];
 
   const summaryMd = [
-    `# Compaction Benchmark Summary (${mode.toUpperCase()} · k=${k})`,
+    `# 3-Way Compaction Benchmark Summary (${mode.toUpperCase()} · k=${k})`,
     ``,
     `- **Code Revision**: \`${revision}\``,
     `- **Timestamp**: \`${stamp}\``,
     `- **Models**: Agent=\`${agentModelLabel}\` | Compactor=\`${compactorModelLabel}\` | Judge=\`${judgeModelLabel}\``,
     `- **Shared Parameters**: \`contextWindowTokens=${BENCH_CONFIG.contextWindowTokens}\`, \`prewarmRatio=${BENCH_CONFIG.prewarmRatio}\`, \`compactRatio=${BENCH_CONFIG.compactRatio}\`, \`keepRecentMessages=${BENCH_CONFIG.keepRecentMessages}\``,
+    `- **P2 Two-Stage Params**: \`observationMasking={triggerRatio:${BENCH_CONFIG.p2ObservationMasking.triggerRatio}, keepRecentToolResults:${BENCH_CONFIG.p2ObservationMasking.keepRecentToolResults}, minCharsToMask:${BENCH_CONFIG.p2ObservationMasking.minCharsToMask}}\`, \`minDroppableRatio=${BENCH_CONFIG.p2MinDroppableRatio}\`, \`prewarmOnToolTurnOnly=${BENCH_CONFIG.p2PrewarmOnToolTurnOnly}\`, \`fallbackPolicy="${BENCH_CONFIG.p2FallbackPolicy}"\``,
     `- **Raw Results**: \`${path.relative(REPO_ROOT, resultsPath)}\``,
     ``,
-    `## Sync 75% Blocking (S) vs. 60%/75% Pre-emptive Background Compaction (P)`,
+    `## Sync 75% (S) vs. Naive 60/75 Prewarm (P1) vs. Two-Stage L1 Mask + Smart L2 (P2)`,
     tableMd,
     ``,
     `## Per-Trial Breakdown`,
-    `| Group | Trial | Compaction / Summary Mode | Boundary Stall | Compactor Call | E2E Duration | Drift | Code | Judge (R/G) | Total Tokens (Agent+Comp) | Post-Compact Re-Read |`,
-    `| --- | ---: | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | --- |`,
+    `| Group | Trial | Compaction Events | 1st Stall | Cumulative Stall | Compactor Call | E2E Duration | Drift | Code | Judge (R/G) | Total Tokens (Agent+Comp) | Post-Compact Re-Read |`,
+    `| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | --- |`,
     ...perTrialRows,
     ``,
     `## Failure & Anomaly Notes`,

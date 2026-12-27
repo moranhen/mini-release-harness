@@ -8,7 +8,7 @@ import { after, describe, it } from "node:test";
 import { setImmediate as nextTick } from "node:timers/promises";
 import { z } from "zod";
 import { createArbiter, GroundingEvidence } from "../src/arbiter.js";
-import { createLlmIterativeCompactor, estimateTokens, PreemptiveCompaction, transformContextAsync } from "../src/context.js";
+import { createLlmIterativeCompactor, estimateTokens, maskStaleToolResults, PreemptiveCompaction, transformContextAsync } from "../src/context.js";
 import { agentLoop } from "../src/loop.js";
 import { makeUsage, MockReplayProvider, OpenAICompatibleProvider, OpenAIResponsesProvider } from "../src/provider.js";
 import { estimateSessionCostUsd, SessionStore } from "../src/session.js";
@@ -259,7 +259,7 @@ describe("Pre-emptive compaction", () => {
     assert.ok((jumpRes.compactionStallMs ?? 0) >= 50);
   });
 
-  it("runs offline bench:compaction --mock --k 2 cleanly with P stall << S stall, zero drift, and 100% fact retention", () => {
+  it("runs offline bench:compaction --mock --k 2 cleanly across S, P1, and P2 with zero drift and 100% fact retention", () => {
     const cwd = mkdtempSync(path.join(root, "bench-cli-"));
     cpSync("skills", path.join(cwd, "skills"), { recursive: true });
     const output = execFileSync(
@@ -274,25 +274,398 @@ describe("Pre-emptive compaction", () => {
       .trim()
       .split("\n")
       .map((line) => JSON.parse(line));
-    assert.equal(records.length, 4);
+    assert.equal(records.length, 6);
     const syncRecs = records.filter((r) => r.group === "sync");
     const preRecs = records.filter((r) => r.group === "preemptive");
+    const p2Recs = records.filter((r) => r.group === "two_stage");
     assert.equal(syncRecs.length, 2);
     assert.equal(preRecs.length, 2);
+    assert.equal(p2Recs.length, 2);
     for (const r of records) {
       assert.equal(r.compacted, true);
-      assert.equal(r.llmIterativeCompactionHit, true);
       assert.equal(r.prefixDriftCount, 0);
       assert.equal(r.codeGrade.passed, true);
       assert.equal(r.judgeGrade.passed, true);
     }
-    assert.ok(preRecs.every((r) => r.prewarmSwapHit));
-    assert.ok(syncRecs.every((r) => !r.prewarmSwapHit));
+    assert.ok(syncRecs.every((r) => r.llmIterativeCompactionHit && !r.prewarmSwapHit));
+    assert.ok(preRecs.every((r) => r.llmIterativeCompactionHit && r.prewarmSwapHit));
+    assert.ok(p2Recs.every((r) => r.observationMaskingHit));
     const syncMeanStall = syncRecs.reduce((s, r) => s + r.totalStallMs, 0) / syncRecs.length;
     const preMeanStall = preRecs.reduce((s, r) => s + r.totalStallMs, 0) / preRecs.length;
+    const p2MeanStall = p2Recs.reduce((s, r) => s + r.totalStallMs, 0) / p2Recs.length;
+    const syncMeanTok = syncRecs.reduce((s, r) => s + r.totalTokens, 0) / syncRecs.length;
+    const p2MeanTok = p2Recs.reduce((s, r) => s + r.totalTokens, 0) / p2Recs.length;
     assert.ok(syncMeanStall >= 120, `Expected sync mean stall >= 120ms, got ${syncMeanStall}`);
-    assert.ok(preMeanStall < 25, `Expected preemptive mean stall < 25ms, got ${preMeanStall}`);
-    assert.ok(preMeanStall * 5 < syncMeanStall, `Expected preemptive stall << sync stall (${preMeanStall} vs ${syncMeanStall})`);
+    assert.ok(preMeanStall < 25, `Expected P1 mean stall < 25ms, got ${preMeanStall}`);
+    assert.ok(p2MeanStall < 25, `Expected P2 mean stall < 25ms, got ${p2MeanStall}`);
+    assert.ok(preMeanStall * 5 < syncMeanStall, `Expected P1 stall << S stall (${preMeanStall} vs ${syncMeanStall})`);
+    assert.ok(p2MeanTok < syncMeanTok, `Expected P2 mean tokens (${p2MeanTok}) < S mean tokens (${syncMeanTok})`);
+  });
+
+  it("L1 maskStaleToolResults preserves tool_call_id pairing, guards invariants, keeps offload pointers, never mutates input, and replays through SessionStore", async () => {
+    const offloadLog = ".tmp/tool-outputs/staging-42.log";
+    const messages: AgentMessage[] = [
+      { role: "user", content: "Inspect staging logs and payment lock." },
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          { id: "tc_offload", name: "read_file", arguments: '{"path":"logs/deploy-staging.log"}' },
+          { id: "tc_code", name: "read_file", arguments: '{"path":"src/payment.ts"}' },
+          { id: "tc_synth", name: "read_file", arguments: '{"path":"src/skipped.ts"}' },
+          { id: "tc_hitl", name: "publish_release_draft", arguments: '{"version":"v3.4.0"}' },
+          { id: "tc_short", name: "grep_files", arguments: '{"pattern":"REL-501"}' },
+          { id: "tc_already", name: "read_file", arguments: '{"path":"old.ts"}' },
+          { id: "tc_recent_1", name: "read_file", arguments: '{"path":"src/metrics.ts"}' },
+          { id: "tc_recent_2", name: "read_file", arguments: '{"path":"docs/release-checklist.md"}' },
+        ],
+      },
+      {
+        role: "tool",
+        tool_call_id: "tc_offload",
+        name: "read_file",
+        content: `${"staging line ".repeat(60)}\n[Output truncated: 9000 bytes. Full output offloaded to ${offloadLog}. Use read_file with line range to inspect.]`,
+      },
+      {
+        role: "tool",
+        tool_call_id: "tc_code",
+        name: "read_file",
+        content: `[src/payment.ts L1-L64]\nL1: export class PaymentService {}\n${"body-line ".repeat(70)}`,
+      },
+      {
+        role: "tool",
+        tool_call_id: "tc_synth",
+        name: "read_file",
+        synthetic: true,
+        content: "Skipped due to user steering ".repeat(30),
+      },
+      {
+        role: "tool",
+        tool_call_id: "tc_hitl",
+        name: "publish_release_draft",
+        content: `Tool "publish_release_draft" blocked by PreToolHook: Operator denied release ${"detail ".repeat(70)}`,
+      },
+      {
+        role: "tool",
+        tool_call_id: "tc_short",
+        name: "grep_files",
+        content: "src/payment.ts:42: REL-501",
+      },
+      {
+        role: "tool",
+        tool_call_id: "tc_already",
+        name: "read_file",
+        content: `[masked tool_result: read_file (900 chars cleared to preserve context budget; preview: "${"p".repeat(420)}"; re-read if needed)]`,
+      },
+      {
+        role: "tool",
+        tool_call_id: "tc_recent_1",
+        name: "read_file",
+        content: `recent-1 ${"metrics ".repeat(80)}`,
+      },
+      {
+        role: "tool",
+        tool_call_id: "tc_recent_2",
+        name: "read_file",
+        content: `recent-2 ${"checklist ".repeat(80)}`,
+      },
+    ];
+    const snapshot = structuredClone(messages);
+
+    // Below triggerRatio -> untouched
+    const skipped = maskStaleToolResults(messages, { contextWindowTokens: 50_000, triggerRatio: 0.60 });
+    assert.equal(skipped.masked, false);
+    assert.equal(skipped.messages, messages);
+
+    // Above triggerRatio -> masks only tc_offload and tc_code
+    const masked = maskStaleToolResults(messages, {
+      contextWindowTokens: 1200,
+      triggerRatio: 0.60,
+      keepRecentToolResults: 2,
+      minCharsToMask: 400,
+    });
+    assert.deepEqual(messages, snapshot, "Input messages array must never be mutated in place");
+    assert.equal(masked.masked, true);
+    assert.equal(masked.maskedCount, 2);
+    assert.deepEqual(masked.maskedToolCallIds, ["tc_offload", "tc_code"]);
+    assert.ok(masked.estimatedTokensAfter < masked.estimatedTokensBefore);
+    assert.equal(masked.messages.length, messages.length, "Must never delete tool messages");
+
+    // Verify tool_call_id and name pairing preserved for every tool message
+    for (let i = 2; i < messages.length; i++) {
+      assert.equal(masked.messages[i]!.role, "tool");
+      assert.equal(masked.messages[i]!.tool_call_id, messages[i]!.tool_call_id);
+      assert.equal(masked.messages[i]!.name, messages[i]!.name);
+    }
+
+    // Offload pointer format
+    const mOffload = masked.messages[2]!.content!;
+    assert.match(mOffload, /^\[masked tool_result: read_file \(\d+ chars cleared; full output offloaded at \.tmp\/tool-outputs\/staging-42\.log; use read_file if needed\)\]$/);
+    // Preview format (<= 120 chars, single-line)
+    const mCode = masked.messages[3]!.content!;
+    assert.match(mCode, /^\[masked tool_result: read_file \(\d+ chars cleared to preserve context budget; preview: "[^"\n]{1,120}"; re-read if needed\)\]$/);
+    // Protected messages untouched verbatim
+    assert.equal(masked.messages[4]!.content, messages[4]!.content, "synthetic tool result must never be masked");
+    assert.equal(masked.messages[5]!.content, messages[5]!.content, "HITL denial must never be masked");
+    assert.equal(masked.messages[6]!.content, messages[6]!.content, "short output (< minCharsToMask) must never be masked");
+    assert.equal(masked.messages[7]!.content, messages[7]!.content, "already-masked output must never be re-masked");
+    assert.equal(masked.messages[8]!.content, messages[8]!.content, "recent tool result #1 must stay verbatim");
+    assert.equal(masked.messages[9]!.content, messages[9]!.content, "recent tool result #2 must stay verbatim");
+
+    // Round-trip through agentLoop + SessionStore.loadMessages() losslessly (post-mask drops < 60% -> 0 L2 calls)
+    const session = new SessionStore("mask-replay", root);
+    for (const m of messages) session.append({ type: "message", message: m });
+    let compactorCalls = 0;
+    const provider = new MockReplayProvider([answer("verified after masking")]);
+    const loopRes = await agentLoop({
+      ...common,
+      session,
+      provider,
+      contextWindowTokens: 2200,
+      keepRecentMessages: 2,
+      compactor: () => { compactorCalls++; return "should-not-run"; },
+      preemptiveCompaction: {
+        enabled: true,
+        prewarmRatio: 0.60,
+        compactRatio: 0.75,
+        observationMasking: { enabled: true, triggerRatio: 0.60, keepRecentToolResults: 2, minCharsToMask: 400 },
+      },
+    });
+    assert.equal(compactorCalls, 0, "L1 masking should avoid L2 LLM compaction & prewarm when post-mask ratio < 60%");
+    const compEv = session.getEvents().find((e) => e.type === "compaction");
+    assert.ok(compEv && compEv.type === "compaction");
+    assert.equal(compEv.compactionMode, "observation_masking");
+    assert.equal(compEv.maskedCount, 2);
+    assert.deepEqual(compEv.maskedToolCallIds, ["tc_offload", "tc_code"]);
+    assert.equal(compEv.prewarmTriggered, false);
+    assert.equal(compEv.droppedCount, 0);
+    // SessionStore.loadMessages() must reconstruct the exact masked history + final reply
+    assert.deepEqual(session.loadMessages(), JSON.parse(JSON.stringify(loopRes.messages)));
+    assert.ok(session.loadMessages()[2]!.content!.includes(offloadLog));
+
+    // When post-masking ratio remains in [60%, 75%) and blind prewarm is allowed, L2 prewarm arms on masked messages
+    let prewarmAfterMaskCalls = 0;
+    const postMaskScheduler = new PreemptiveCompaction({
+      prewarmRatio: 0.60,
+      compactRatio: 0.75,
+      observationMasking: { enabled: true, triggerRatio: 0.60, keepRecentToolResults: 2, minCharsToMask: 400 },
+    });
+    const postMaskWindow = Math.ceil(masked.estimatedTokensAfter / 0.65);
+    const postMaskRes = await postMaskScheduler.beforeCall(messages, {
+      contextWindowTokens: postMaskWindow,
+      keepRecentMessages: 2,
+      compactor: () => { prewarmAfterMaskCalls++; return "post-mask-prewarm"; },
+    });
+    assert.equal(postMaskRes.compactionMode, "observation_masking");
+    assert.equal(prewarmAfterMaskCalls, 1, "Post-masking ratio still in [60%, 75%) should arm L2 prewarm");
+    postMaskScheduler.dispose();
+  });
+
+  it("L2 minDroppableRatio skips premature shallow prewarm and fires once droppable ratio is sufficient", async () => {
+    const scheduler = new PreemptiveCompaction({ prewarmRatio: 0.60, compactRatio: 0.75, minDroppableRatio: 0.30 });
+    let calls = 0;
+    const cfg = { contextWindowTokens: 1000, keepRecentMessages: 2, compactor: () => { calls++; return "ready"; } };
+
+    // Shallow prefix (~15% of tokens) + large kept tail (~48%) -> total 63% >= 60%, but droppable < 30%
+    const shallow: AgentMessage[] = [
+      { role: "user", content: "x".repeat(520) },
+      { role: "assistant", content: "y".repeat(900) },
+      { role: "user", content: "z".repeat(800) },
+    ];
+    assert.ok(estimateTokens(shallow) >= 600 && estimateTokens(shallow) < 750);
+    await scheduler.beforeCall(shallow, cfg);
+    assert.equal(calls, 0, "Must skip prewarm when droppable prefix ratio < minDroppableRatio");
+
+    // Push more turns so droppable prefix grows >= 30% while total stays in [60%, 75%)
+    const deep: AgentMessage[] = [
+      { role: "user", content: "a".repeat(1200) },
+      { role: "assistant", content: "b".repeat(400) },
+      { role: "user", content: "c".repeat(300) },
+      { role: "assistant", content: "d".repeat(300) },
+    ];
+    assert.ok(estimateTokens(deep) >= 600 && estimateTokens(deep) < 750);
+    await scheduler.beforeCall(deep, cfg);
+    assert.equal(calls, 1, "Must fire prewarm once droppable prefix ratio >= minDroppableRatio");
+    scheduler.dispose();
+  });
+
+  it("L2 prewarmOnToolTurnOnly eliminates 60%-74% terminal-turn speculative waste and arms cleanly on tool-call turns", async () => {
+    // 1. Terminal prose turn at 60%-74% -> zero speculative compactor calls!
+    let terminalCalls = 0;
+    const termRes = await agentLoop({
+      ...common,
+      ...options,
+      messages: history(), // exactly 600 / 1000 = 60%
+      provider: new MockReplayProvider([answer("done without tools")]),
+      preemptiveCompaction: { enabled: true, prewarmOnToolTurnOnly: true },
+      compactor: () => { terminalCalls++; return "wasted"; },
+    });
+    assert.equal(termRes.finalText, "done without tools");
+    assert.equal(terminalCalls, 0, "prewarmOnToolTurnOnly must NOT fire speculative prewarm on terminal no-tool turn");
+
+    // 2. Tool-call turn in 60%-74% -> arms prewarm via maybePrewarm() after tool results and swaps at >=75%!
+    let toolTurnCalls = 0;
+    const session = new SessionStore("tool-turn-prewarm", root);
+    for (const m of history()) session.append({ type: "message", message: m });
+    // Start at 58% (< 60%), Turn 1 calls tool (+400 chars -> ~65% -> maybePrewarm arms!), Turn 2 calls tool (+600 chars -> >=75% -> swaps!)
+    const baseMsgs: AgentMessage[] = [
+      { role: "user", content: ("NEVER publish " + pointer + " ").padEnd(1800, "x") },
+      { role: "assistant", content: "ack" },
+      { role: "user", content: "inspect" },
+    ];
+    const toolSession = new SessionStore("tool-turn-prewarm-2", root);
+    for (const m of baseMsgs) toolSession.append({ type: "message", message: m });
+    let toolIdx = 0;
+    const toolRes = await agentLoop({
+      ...common,
+      contextWindowTokens: 1000,
+      keepRecentMessages: 2,
+      session: toolSession,
+      provider: new MockReplayProvider([call(), call(), answer("final")]),
+      tools: [{ ...read, execute: () => (toolIdx++ === 0 ? "m".repeat(520) : "n".repeat(700)) }],
+      preemptiveCompaction: { enabled: true, prewarmRatio: 0.60, compactRatio: 0.75, prewarmOnToolTurnOnly: true },
+      compactor: () => { toolTurnCalls++; return "prewarmed-after-tool"; },
+    });
+    assert.equal(toolRes.finalText, "final");
+    assert.equal(toolTurnCalls, 1, "maybePrewarm must fire exactly once after tool turn in [60%, 75%)");
+    const compEv = toolSession.getEvents().find((e) => e.type === "compaction");
+    assert.ok(compEv && compEv.type === "compaction");
+    assert.equal(compEv.compactionMode, "preemptive_swap");
+    assert.equal(compEv.prewarmTriggered, true);
+  });
+
+  it("L2 fallbackPolicy supports deterministic (default) vs sync_llm on M2 overshoot and degrades safely if sync_llm throws", async () => {
+    // 1. Default deterministic fallback: 1 compactor call total, deterministic-fallback summary
+    const detScheduler = new PreemptiveCompaction({ fallbackPolicy: "deterministic" });
+    let detCalls = 0;
+    const detMsgs = history();
+    const detCfg = { ...options, compactor: () => { detCalls++; return "early-draft"; } };
+    await detScheduler.beforeCall(detMsgs, detCfg);
+    detMsgs.push({ role: "assistant", content: "a".repeat(3500) }, { role: "user", content: "final question" });
+    const detRes = await detScheduler.beforeCall(detMsgs, detCfg);
+    assert.equal(detCalls, 1);
+    assert.equal(detRes.compactionMode, "sync_fallback");
+    assert.match(detRes.summary, /deterministic-fallback/);
+
+    // 2. sync_llm fallback: re-runs compactor synchronously on fresh safeSplit for higher fidelity
+    const llmScheduler = new PreemptiveCompaction({ fallbackPolicy: "sync_llm" });
+    let llmCalls = 0;
+    const llmMsgs = history();
+    const llmCfg = {
+      ...options,
+      compactor: () => {
+        llmCalls++;
+        return llmCalls === 1 ? "early-draft" : "fresh-sync-llm-summary";
+      },
+    };
+    await llmScheduler.beforeCall(llmMsgs, llmCfg);
+    llmMsgs.push({ role: "assistant", content: "a".repeat(3500) }, { role: "user", content: "final question" });
+    const llmRes = await llmScheduler.beforeCall(llmMsgs, llmCfg);
+    assert.equal(llmCalls, 2);
+    assert.equal(llmRes.compactionMode, "sync_fallback");
+    assert.match(llmRes.summary, /fresh-sync-llm-summary/);
+    assert.ok(llmRes.summary.includes(pointer));
+
+    // 3. sync_llm retry throws -> still degrades gracefully to deterministicSixElementSummarize
+    const throwScheduler = new PreemptiveCompaction({ fallbackPolicy: "sync_llm" });
+    let throwCalls = 0;
+    const throwMsgs = history();
+    const throwCfg = {
+      ...options,
+      compactor: async () => {
+        throwCalls++;
+        if (throwCalls === 1) return "early-draft";
+        throw new Error("compactor 503 during sync_llm fallback");
+      },
+    };
+    await throwScheduler.beforeCall(throwMsgs, throwCfg);
+    throwMsgs.push({ role: "assistant", content: "a".repeat(3500) }, { role: "user", content: "final question" });
+    const throwRes = await throwScheduler.beforeCall(throwMsgs, throwCfg);
+    assert.equal(throwCalls, 2);
+    assert.equal(throwRes.compactionMode, "sync_fallback");
+    assert.match(throwRes.summary, /deterministic-fallback/);
+    assert.ok(throwRes.summary.includes(pointer));
+  });
+
+  it("L1->L2 two-stage orchestration disposes invalidated drafts, falls through to L2 when still >= 75%, and works in standalone transformContextAsync", async () => {
+    // 1. Standalone transformContextAsync with L1 observationMasking bringing usage < 75% (0 LLM compactor calls)
+    let standaloneCalls = 0;
+    const toolMsgs: AgentMessage[] = [
+      { role: "user", content: "Audit logs" },
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          { id: "t1", name: "read_file", arguments: '{"path":"logs/a.log"}' },
+          { id: "t2", name: "read_file", arguments: '{"path":"src/b.ts"}' },
+        ],
+      },
+      { role: "tool", tool_call_id: "t1", name: "read_file", content: `${"log ".repeat(500)}\nFull output offloaded to ${pointer}.` },
+      { role: "tool", tool_call_id: "t2", name: "read_file", content: "small recent tool output" },
+    ];
+    const l1Only = await transformContextAsync(toolMsgs, {
+      contextWindowTokens: 900,
+      compactThreshold: 0.75,
+      keepRecentMessages: 1,
+      compactor: () => { standaloneCalls++; return "unused"; },
+      observationMasking: { enabled: true, triggerRatio: 0.60, keepRecentToolResults: 1, minCharsToMask: 400 },
+    });
+    assert.equal(standaloneCalls, 0);
+    assert.equal(l1Only.compacted, true);
+    assert.equal(l1Only.compactionMode, "observation_masking");
+    assert.equal(l1Only.maskedCount, 1);
+
+    // 2. When L1 masking invalidates a prior L2 draft and post-masking ratio is still >= 75%,
+    //    PreemptiveCompaction disposes the stale draft and proceeds straight to L2 on the masked messages.
+    let abortedSignal!: AbortSignal;
+    let l2ReceivedMasked = false;
+    const draftMsgs: AgentMessage[] = [
+      { role: "user", content: "intro" },
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          { id: "d1", name: "read_file", arguments: '{"path":"a.log"}' },
+          { id: "d2", name: "read_file", arguments: '{"path":"b.log"}' },
+        ],
+      },
+      { role: "tool", tool_call_id: "d1", name: "read_file", content: "old-tool ".repeat(200) },
+      { role: "tool", tool_call_id: "d2", name: "read_file", content: "mid-tool ".repeat(120) },
+      { role: "user", content: "next" },
+    ];
+    const sched2 = new PreemptiveCompaction({
+      prewarmRatio: 0.60,
+      compactRatio: 0.75,
+      observationMasking: { enabled: true, triggerRatio: 0.60, keepRecentToolResults: 2, minCharsToMask: 400 },
+    });
+    // At 2 tools with keepRecentToolResults=2, L1 masks 0 -> L2 prewarm starts on draftMsgs[0..3]
+    await sched2.beforeCall(draftMsgs, {
+      contextWindowTokens: 1400,
+      keepRecentMessages: 1,
+      compactor: ({ signal }) => { abortedSignal = signal!; return new Promise(() => {}); },
+    });
+    // Push a 3rd tool call + huge output so d1 becomes maskable (invalidating draft!) AND post-masking ratio is still >= 75%
+    draftMsgs.push(
+      { role: "assistant", content: null, tool_calls: [{ id: "d3", name: "read_file", arguments: '{"path":"c.log"}' }] },
+      { role: "tool", tool_call_id: "d3", name: "read_file", content: "huge-latest ".repeat(350) },
+      { role: "user", content: "final" },
+    );
+    const fallthrough = await sched2.beforeCall(draftMsgs, {
+      contextWindowTokens: 1400,
+      keepRecentMessages: 1,
+      compactor: ({ droppedMessages }) => {
+        l2ReceivedMasked = droppedMessages.some((m) => m.role === "tool" && m.tool_call_id === "d1" && (m.content?.startsWith("[masked tool_result:") ?? false));
+        return "l2-after-l1";
+      },
+    });
+    assert.ok(abortedSignal.aborted, "Stale L2 draft invalidated by L1 masking must be disposed");
+    assert.equal(l2ReceivedMasked, true, "L2 compaction must run on the L1-masked messages");
+    assert.equal(fallthrough.compacted, true);
+    assert.equal(fallthrough.compactionMode, "sync_fallback");
+    assert.equal(fallthrough.maskedCount, 1);
+    assert.deepEqual(fallthrough.maskedToolCallIds, ["d1"]);
+    assert.match(fallthrough.summary, /l2-after-l1/);
+    sched2.dispose();
   });
 });
 

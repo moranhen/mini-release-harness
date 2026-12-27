@@ -74,11 +74,11 @@ The runner SHALL accept `--dual-brain` and optional `--arbiter-model`, support `
 
 ---
 
-### Requirement: Controlled-Variable Pre-emptive Compaction Benchmark
-`evals/bench-compaction.ts` (invoked via `npm run bench:compaction`) SHALL run a controlled-variable comparison between Sync 75% Blocking Compaction (Group S) and 60%/75% Pre-emptive Background Compaction (Group P) on an isolated multi-file Git fixture across `k` trials in both `--mock` and `--live` modes.
+### Requirement: Controlled-Variable 3-Way Compaction Benchmark (S vs P1 vs P2)
+`evals/bench-compaction.ts` (invoked via `npm run bench:compaction`) SHALL run a controlled-variable 3-way comparison between Sync 75% Blocking Compaction (Group S), Naive 60%/75% Pre-emptive Background Compaction (Group P1), and Two-Stage Context Slimming (Group P2: L1 Observation Masking + Smart L2 Prewarm with `minDroppableRatio`, `prewarmOnToolTurnOnly`, and `fallbackPolicy: "sync_llm"`) on an isolated multi-file Git fixture across `k` interleaved trials in both `--mock` and `--live` modes.
 
-#### Scenario: Comparing turn-boundary stall latency, prefix invariance, and post-compaction recall
+#### Scenario: Comparing turn-boundary stall latency, cumulative stall, tokens, prefix invariance, and post-compaction recall
 - **WHEN** `npm run bench:compaction -- [--mock|--live] [--k N]` runs
-- **THEN** both Group S and Group P SHALL execute the identical 3-stage multi-turn session with identical `contextWindowTokens`, `keepRecentMessages`, `0.75` compact threshold, and `createLlmIterativeCompactor` on isolated temporary Git workspaces cleaned up in `finally`
+- **THEN** Groups S, P1, and P2 SHALL execute the identical 3-stage multi-turn session with identical `contextWindowTokens`, `keepRecentMessages`, `0.75` compact threshold, and `createLlmIterativeCompactor` on isolated temporary Git workspaces cleaned up in `finally`
 - **AND** the runner SHALL grade every trial with deterministic fact-retention checks (`REL-501`, `src/payment.ts:42`, offloaded `.tmp/` log pointer or staging failure symptom, `NO-GO`, `compacted === true`, `prefixDriftCount === 0`) plus a binary `recall` & `grounding` LLM Judge (mock in `--mock`, independent `JUDGE_*` in `--live`)
-- **AND** SHALL write git-ignored artifacts to `evals/reports/<timestamp>-compaction-<mode>/{summary.md,results.jsonl}` and print a comparison table covering compaction/prewarm hit counts, mean & max/P95 turn-boundary stall latency (`compactionStallMs`), end-to-end duration, prefix drift, recall/grounding pass rates, and mean total tokens (including compactor tokens).
+- **AND** SHALL write git-ignored artifacts to `evals/reports/<timestamp>-compaction-<mode>/{summary.md,results.jsonl}` and print a 3-column comparison table covering compaction counts & mode breakdowns (`observation_masking` / `preemptive_swap` / `sync_fallback` / `sync_blocking`), 1st-boundary & cumulative stall latency, end-to-end duration, prefix drift, recall/grounding pass rates, mean total tokens (with delta vs S), and Agent KV-cache hit rate.
