@@ -2,7 +2,7 @@
 
 > **语言**: [English](./README.md) | **简体中文**
 
-一个极简、生产级风格的 TypeScript Agent Harness，面向本地 Git 仓库提供 PR 审查与发版战情室能力——**零重型 Agent 框架**、**仅 1 个运行时依赖（`zod`）**，`src/` 共 **`6,769` 行代码覆盖 `12` 个模块**，配套 **`90` 条确定性测试（`13` 个套件）** 与活体 [OpenSpec 契约](./openspec/specs/)。每一处循环状态流转、KV-Cache 前缀边界、安全门禁与上下文压缩策略都清晰可见、可直接审计，没有黑盒框架魔法。
+一个极简、生产级风格的 TypeScript Agent Harness，面向本地 Git 仓库提供 PR 审查与发版战情室能力——**零重型 Agent 框架**、**仅 1 个运行时依赖（`zod`）**，`src/` 共 **`6,952` 行代码覆盖 `12` 个模块**，配套 **`91` 条确定性测试（`13` 个套件）** 与活体 [OpenSpec 契约](./openspec/specs/)。每一处循环状态流转、KV-Cache 前缀边界、安全门禁与上下文压缩策略都清晰可见、可直接审计，没有黑盒框架魔法。
 
 ### 核心能力
 
@@ -42,7 +42,7 @@ flowchart TD
 
 ```bash
 npm install
-npx tsc --noEmit && npm test        # 严格类型检查 + 13 个套件共 90 条确定性单测
+npx tsc --noEmit && npm test        # 严格类型检查 + 13 个套件共 91 条确定性单测
 npm run eval -- --mock              # 12/12 Code pass^3，100% Judge pass@1，0 HITL 越权（36 trials）
 npm run bench:compaction -- --mock  # S vs P1 vs P2 三路压缩阻塞与 Token 基准（离线确定性）
 npm run serve -- --mock             # 启动零构建可观测与异步 HITL 控制台：http://127.0.0.1:3789
@@ -89,23 +89,24 @@ npm run eval -- --live --k 1 --arbiter-model gpt-6.2-sol
 - **置信度与方法学提示**：本组数据为 12 个用例上的**单次试跑（`k=1`）快照**——B（`9/12`）与 C（`10/12`）之间 1 例差距处于采样波动范围内（C 在 `warroom-02-cache-conditional` 耗尽 8 轮 `max_turns`，B 在纯澄清题跳过 Arbiter 后丢掉 `ambig-01-vague-pr`）。此外，`gpt-6.2-sol` 与 `gpt-6.3-astra` 裁判同属一个模型家族，且各组绑定各自的接口协议。
 - **完整明细**：分阶段 Token 拆解（缓存输入 / 未命中输入 / 输出）、逐例失败归因与复现命令见 [evaluation.md](./openspec/changes/archive/2026-12-27-v3-planb-preemptive-compaction-dual-routing/evaluation.md)。
 
-### 三路压缩实测基准（`6b0c1e5` · `k=3` · 9 次真实试跑 · `deepseek-chat` + `gpt-6.3-astra` 裁判）
+### 三路压缩实测基准（`b242112` · `k=3` · 9 次真实试跑 · 无泄露召回 · `deepseek-chat` + `gpt-6.3-astra` 裁判）
 
-3 阶段控制变量长会话对比（`contextWindowTokens=5500`、`keepRecentMessages=2`、`prewarmRatio=0.60`、`compactRatio=0.75`、交替顺序 `S#1, P1#1, P2#1 .. P2#3`，命令 `npm run bench:compaction -- --live --k 3`）：
+3 阶段控制变量长会话对比（`contextWindowTokens=5500`、`keepRecentMessages=2`、`prewarmRatio=0.60`、`compactRatio=0.75`、中性无泄露 Stage-3 召回提示、精确单次落盘指针校验、完整未截断裁判真值、交替顺序 `S#1, P1#1, P2#1 .. P2#3`，命令 `npm run bench:compaction -- --live --k 3`）：
 
-| 指标 | Group S · 同步 75% | Group P1 · 朴素 60/75 预热 | Group P2 · 两阶段（L1 遮蔽 + 智能 L2） |
+| 指标（全部 3 次试跑均值） | Group S · 同步 75% | Group P1 · 朴素 60/75 预热 | Group P2 · 两阶段（L1 遮蔽 + 智能 L2） |
 | --- | ---: | ---: | ---: |
-| 压缩模式（`mask / swap / fallback / sync`） | `0 / 0 / 0 / 3`（`3` 次） | `0 / 3 / 1 / 0`（`4` 次） | `3 / 0 / 3 / 0`（`6` 次） |
-| LLM 压缩调用次数（`llm` / `det`） | `3`（`3` / `0`） | `6`（`4` / `0`） | **`3`**（`3` / `0`，较 P1 `-50%`） |
-| 首次边界阻塞 — 均值 / 最大 | `4,677.99 ms` / `4,981.95 ms` | **`0.46 ms`** / `0.53 ms`（`-100.0%`） | **`0.20 ms`** / `0.32 ms`（`-100.0%`） |
-| 全会话累计阻塞 — 均值 / 最大 | `4,677.99 ms` / `4,981.95 ms` | **`1,636.12 ms`** / `4,907.47 ms`（`-65.0%`） | `5,663.28 ms` / `6,518.79 ms`（`+21.1%`） |
-| 端到端均值耗时 / 前缀漂移 | `20,713 ms` / `0` | **`17,588 ms`**（`-15.1%`）/ `0` | `20,665 ms`（`-0.2%`）/ `0` |
-| Code 召回 `pass^3` / Judge Recall · Grounding | `3/3` / `3/3` · `0/3` | `3/3` / `3/3` · `0/3` | **`3/3` / `3/3` · `1/3`** |
-| 总 Token 均值（Agent + 压缩，Δ vs S） | `28,923`（`24,392+4,531`） | `29,828`（`24,931+4,898`，`+3.1%`） | **`27,609`**（`22,769+4,840`，**`-4.5%`**） |
-| Agent KV-Cache 命中率 | `67.5%` | `67.1%` | `64.8%` |
+| 压缩模式（`mask / swap / fallback / sync`） | `0 / 0 / 0 / 7`（`7` 次） | `0 / 3 / 5 / 0`（`8` 次） | `3 / 0 / 5 / 0`（`8` 次） |
+| LLM 压缩调用次数（`llm` / `det`） | `7`（`7` / `0`） | `8`（`8` / `0`） | **`5`**（`5` / `0`，较 P1 `-37.5%`） |
+| 首次边界阻塞 — 均值 / 最大 | `5,097.93 ms` / `6,110.80 ms` | **`0.40 ms`** / `0.51 ms`（`-100.0%`） | **`0.44 ms`** / `0.81 ms`（`-100.0%`） |
+| 全会话累计阻塞 — 均值 / 最大 | `15,630.43 ms` / `36,133.60 ms` | **`11,883.25 ms`** / `23,358.26 ms`（`-24.0%`） | `12,199.81 ms` / `22,928.94 ms`（`-21.9%`） |
+| 端到端均值耗时 / 前缀漂移 | `33,543 ms` / `0` | `29,953 ms`（`-10.7%`）/ `0` | **`29,258 ms`**（`-12.8%`）/ `0` |
+| Code 召回 `pass^3`（精确指针 · 症状） | `FAIL (2/3 · 3/3)` | `PASS (3/3 · 3/3)` | **`PASS (3/3 · 3/3)`** |
+| Judge Recall / Grounding（无泄露、全量日志） | `0/3` · `0/3` | `0/3` · `0/3` | **`1/3`** · `0/3` |
+| 总 Token 均值（Agent + 压缩，Δ vs S） | `44,592`（`31,552+13,040`） | `41,411`（`28,634+12,776`，`-7.1%`） | **`32,331`**（`24,903+7,428`，**`-27.5%`**） |
+| Agent KV-Cache 命中率 | `50.1%` | `47.8%` | **`55.3%`** |
 
-- **坦诚权衡**：**P1** 在浅切分（5 条）未二次超窗的 2/3 试跑中取得了最快端到端耗时（`17,588 ms`，`-15.1%`）与最低累计阻塞（`1,636 ms`，`-65.0%`），但代价是 **`6` 次压缩 LLM 调用**（每轮 2 次，含 60%–74% 终结回合的未用预热）与总 Token **`+3.1%`**。**P2** 彻底消除了投机预热浪费（`3` 次调用较 P1 `-50%`），首次瘦身压至 **`0.20 ms`**（`0` 次 LLM 调用），取得三组**最低总 Token**（`27,609`，较 S **`-4.5%`**、较 P1 **`-7.4%`**），并斩获全部 9 次试跑中唯一的 `2/2` Recall+Grounding 满分（`1/3`），保持 `0` 漂移与 `0/9` 重读早期文件——代价是 L1 遮蔽将压力压回 60% 以下后，Stage 3 一次性越过 75% 在第 6 轮触发了一次同步 L2 压缩（累计阻塞 `5,663 ms`，端到端耗时与 S 基本持平 `-0.2%`）。
-- **边界提示**：`contextWindowTokens=5500` 属于**受控微窗口基准**，用于验证真实 LLM 延迟重叠、L1 Token 降幅与投机预热消除，而非 128k 生产级超长上下文摘要保真度测试。逐次明细见 [v3 两阶段上下文瘦身实测报告](./openspec/changes/archive/2026-12-27-v3-two-stage-observation-masking/evaluation.md)。
+- **坦诚权衡**：按每组全部 3 次试跑均值统计，**P2** 取得**最低总 Token**（`32,331`，较 S **`-27.5%`**、较 P1 **`-21.9%`**）、**最少 LLM 压缩调用**（`5` 次 vs S `7` / P1 `8`）、**最高 KV-Cache 命中率**（`55.3%`）、**最快全 3 试跑端到端均值**（`29,258 ms`，较 S `-12.8%`）、`3/3` 精确落盘指针 Code `pass^3`（S 为 `2/3` FAIL），以及唯一 `1/3` 严格无泄露 Judge Recall（`0` 漂移）。**P1** 在全 3 试跑累计阻塞均值上略低于 P2（`11,883 ms` vs `12,200 ms`，较 S `-24.0%`），但 3 次试跑全部因浅切分触发了后续 `sync_fallback`（共 `8` 次 LLM 调用）。消除 Stage-3 提示词泄露后也如实暴露出：`deepseek-chat` 在三组中都容易在摘要中丢失细粒度日志字段（`IdempotencyLockRaceException` / `ord_98421`），除非像 `two_stage #1` 那样沿保留的落盘指针回读验证。
+- **边界提示**：`contextWindowTokens=5500`（`k=3`）属于**受控微窗口基准**且存在真实多轮采样方差（每组各有 1 次高轮次异常样本：S #3、P1 #2、P2 #1），并非 128k 生产级超长上下文摘要保真度测试。逐次明细与逐轮 Token 占比轨迹见 [v3 两阶段上下文瘦身实测报告](./openspec/changes/archive/2026-12-27-v3-two-stage-observation-masking/evaluation.md)。
 
 ---
 
@@ -127,21 +128,21 @@ npm run eval -- --live --k 1 --arbiter-model gpt-6.2-sol
 ```text
 mini-release-harness/
 ├── AGENTS.md                           # 24 行 — 极薄根契约：目录地图、精确验证命令与 Never 红线
-├── src/                                # 共 6,769 行，覆盖 12 个模块（仅 1 个运行时依赖：zod）
+├── src/                                # 共 6,952 行，覆盖 12 个模块（仅 1 个运行时依赖：zod）
 │   ├── arbiter.ts          (128)       # 零工具只读证据复核、超时保底回退与端点路由选择
-│   ├── types.ts            (185)       # 核心契约、推理透传结构与 SessionEvent / 压缩配置类型
+│   ├── types.ts            (215)       # 核心契约、推理透传结构与 SessionEvent / 压缩配置类型
 │   ├── tools.ts            (228)       # 4 个热层工具、Turn-0 冻结 AGENTS.md 加载、safePath 与防注入
 │   ├── dream.ts            (242)       # 离线 CoW Dreaming（vN->vN+1、防投毒、Snapshot-per-Session）
 │   ├── cli.ts              (244)       # CLI 与 `serve` 入口、实时缓存命中率与 TTY/非 TTY HITL
 │   ├── provider.ts         (259)       # Chat Completions + Responses API 双适配、MockReplay、消息清洗
 │   ├── mcp-bridge.ts       (290)       # 可选 stdio MCP 懒加载桥接器（2 固定元工具 + 动态 HITL）
-│   ├── loop.ts             (311)       # 双层 agentLoop、3 连败熔断器、Turn-1 重建与工具后预热调度
+│   ├── loop.ts             (328)       # 双层 agentLoop、3 连败熔断器、Turn-1 重建与工具后预热调度
 │   ├── session.ts          (384)       # Append-only JSONL 持久化、崩溃孤儿自愈、单调 seq 与跨重启恢复
-│   ├── context.ts          (981)       # SHA-256 前缀守护、UTF-8 落盘、L1 观察遮蔽与智能 L2 压缩
+│   ├── context.ts         (1117)       # SHA-256 前缀守护、UTF-8 落盘、L1 观察遮蔽与智能 L2 压缩
 │   ├── server.ts          (1207)       # 原生 node:http 多会话 SSE 服务端、TTL 混合重建、CSRF 与异步 HITL
 │   └── dashboard.ts       (2310)       # 零构建三栏双语可观测与 HITL 控制台（纯 HTML/CSS/JS）
-├── tests/                              # 90 条确定性 node:test 测试，覆盖 13 个套件（无需 API Key）
-│   ├── planb.test.ts        (35)       # L1 遮蔽、智能 L2 守卫、原子切换、阻塞遥测与按证据路由
+├── tests/                              # 91 条确定性 node:test 测试，覆盖 13 个套件（无需 API Key）
+│   ├── planb.test.ts        (36)       # L1 遮蔽、智能 L2 守卫、原子切换、阻塞遥测与按证据路由
 │   ├── runtime.test.ts      (27)       # 核心不变量、崩溃孤儿自愈、Turn-1 前缀重建、熔断器与双协议
 │   ├── server.test.ts       (11)       # 多会话 SSE/Last-Event-ID、TTL 混合重建、CSRF/415/413 与异步 HITL
 │   ├── mcp-bridge.test.ts    (5)       # 真实 stdio MCP 握手、-92.2% 前缀降幅、零漂移与 HITL

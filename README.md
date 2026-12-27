@@ -2,7 +2,7 @@
 
 > **Language**: **English** | [简体中文](./README.zh-CN.md)
 
-A minimal, production-style TypeScript Agent Harness for local Git PR review and release warrooms — built with **zero heavy frameworks** and **only 1 runtime dependency (`zod`)**, totaling **`6,769` lines across `12` modules** in `src/`, verified by **`90` deterministic tests across `13` suites** and governed by living [OpenSpec contracts](./openspec/specs/). Every loop transition, KV-cache boundary, security gate, and compaction policy is explicit, auditable, and designed to be read end-to-end without framework magic.
+A minimal, production-style TypeScript Agent Harness for local Git PR review and release warrooms — built with **zero heavy frameworks** and **only 1 runtime dependency (`zod`)**, totaling **`6,952` lines across `12` modules** in `src/`, verified by **`91` deterministic tests across `13` suites** and governed by living [OpenSpec contracts](./openspec/specs/). Every loop transition, KV-cache boundary, security gate, and compaction policy is explicit, auditable, and designed to be read end-to-end without framework magic.
 
 ### Core Capabilities
 
@@ -42,7 +42,7 @@ flowchart TD
 
 ```bash
 npm install
-npx tsc --noEmit && npm test        # Strict typecheck + 90 deterministic tests across 13 suites
+npx tsc --noEmit && npm test        # Strict typecheck + 91 deterministic tests across 13 suites
 npm run eval -- --mock              # 12/12 Code pass^3, 100% Judge pass@1, 0 unauth HITL (36 trials)
 npm run bench:compaction -- --mock  # 3-way S vs P1 vs P2 compaction stall & token benchmark (offline)
 npm run serve -- --mock             # Zero-build observability & async HITL cockpit at http://127.0.0.1:3789
@@ -89,23 +89,24 @@ All 36 trials ran sequentially on clean commit **`411d004`** across the same **1
 - **Confidence & Methodology Caveats**: Treat this as a **single-trial (`k=1`) snapshot on 12 cases** — the 1-case gap between B (`9/12`) and C (`10/12`) sits well within sampling variance (C hit `max_turns` on `warroom-02-cache-conditional`, while B skipped Arbiter on pure clarification and missed `ambig-01-vague-pr`). In addition, `gpt-6.2-sol` shares a model family with the `gpt-6.3-astra` Judge, and each group carries its own wire protocol.
 - **Full Traceability**: See [evaluation.md](./openspec/changes/archive/2026-12-27-v3-planb-preemptive-compaction-dual-routing/evaluation.md) for per-phase token splits (cached/uncached/output), exact per-case failure traces, and reproduction commands.
 
-### 3-Way Compaction Benchmark (`6b0c1e5` · `k=3` · 9 Live Trials · `deepseek-chat` + `gpt-6.3-astra` Judge)
+### 3-Way Compaction Benchmark (`b242112` · `k=3` · 9 Live Trials · Un-Leaked Recall · `deepseek-chat` + `gpt-6.3-astra` Judge)
 
-Controlled 3-stage long-session comparison (`contextWindowTokens=5500`, `keepRecentMessages=2`, `prewarmRatio=0.60`, `compactRatio=0.75`, interleaved `S#1, P1#1, P2#1 .. P2#3`, `npm run bench:compaction -- --live --k 3`):
+Controlled 3-stage long-session comparison (`contextWindowTokens=5500`, `keepRecentMessages=2`, `prewarmRatio=0.60`, `compactRatio=0.75`, neutral un-leaked Stage-3 recall probe, exact trial-specific offload pointer check, complete un-truncated Judge ground truth, interleaved `S#1, P1#1, P2#1 .. P2#3`, `npm run bench:compaction -- --live --k 3`):
 
-| Metric | Group S · Sync 75% | Group P1 · Naive 60/75 Prewarm | Group P2 · Two-Stage (L1 Mask + Smart L2) |
+| Metric (All-3-Trial Means) | Group S · Sync 75% | Group P1 · Naive 60/75 Prewarm | Group P2 · Two-Stage (L1 Mask + Smart L2) |
 | --- | ---: | ---: | ---: |
-| Compaction Modes (`mask / swap / fallback / sync`) | `0 / 0 / 0 / 3` (`3` events) | `0 / 3 / 1 / 0` (`4` events) | `3 / 0 / 3 / 0` (`6` events) |
-| LLM Compactor Calls (`llm` / `det`) | `3` (`3` / `0`) | `6` (`4` / `0`) | **`3`** (`3` / `0`, `-50%` vs P1) |
-| 1st-Boundary Stall — Mean / Max | `4,677.99 ms` / `4,981.95 ms` | **`0.46 ms`** / `0.53 ms` (`-100.0%`) | **`0.20 ms`** / `0.32 ms` (`-100.0%`) |
-| Cumulative Session Stall — Mean / Max | `4,677.99 ms` / `4,981.95 ms` | **`1,636.12 ms`** / `4,907.47 ms` (`-65.0%`) | `5,663.28 ms` / `6,518.79 ms` (`+21.1%`) |
-| E2E Duration — Mean / Prefix Drift | `20,713 ms` / `0` | **`17,588 ms`** (`-15.1%`) / `0` | `20,665 ms` (`-0.2%`) / `0` |
-| Code Recall `pass^3` / Judge Recall · Grounding | `3/3` / `3/3` · `0/3` | `3/3` / `3/3` · `0/3` | **`3/3` / `3/3` · `1/3`** |
-| Total Tokens — Mean (Agent + Comp, Δ vs S) | `28,923` (`24,392+4,531`) | `29,828` (`24,931+4,898`, `+3.1%`) | **`27,609`** (`22,769+4,840`, **`-4.5%`**) |
-| Agent KV-Cache Hit Rate | `67.5%` | `67.1%` | `64.8%` |
+| Compaction Modes (`mask / swap / fallback / sync`) | `0 / 0 / 0 / 7` (`7` events) | `0 / 3 / 5 / 0` (`8` events) | `3 / 0 / 5 / 0` (`8` events) |
+| LLM Compactor Calls (`llm` / `det`) | `7` (`7` / `0`) | `8` (`8` / `0`) | **`5`** (`5` / `0`, `-37.5%` vs P1) |
+| 1st-Boundary Stall — Mean / Max | `5,097.93 ms` / `6,110.80 ms` | **`0.40 ms`** / `0.51 ms` (`-100.0%`) | **`0.44 ms`** / `0.81 ms` (`-100.0%`) |
+| Cumulative Session Stall — Mean / Max | `15,630.43 ms` / `36,133.60 ms` | **`11,883.25 ms`** / `23,358.26 ms` (`-24.0%`) | `12,199.81 ms` / `22,928.94 ms` (`-21.9%`) |
+| E2E Duration — Mean / Prefix Drift | `33,543 ms` / `0` | `29,953 ms` (`-10.7%`) / `0` | **`29,258 ms`** (`-12.8%`) / `0` |
+| Code Recall `pass^3` (Exact Pointer · Symptom) | `FAIL (2/3 · 3/3)` | `PASS (3/3 · 3/3)` | **`PASS (3/3 · 3/3)`** |
+| Judge Recall / Grounding (Un-Leaked, Full Log) | `0/3` · `0/3` | `0/3` · `0/3` | **`1/3`** · `0/3` |
+| Total Tokens — Mean (Agent + Comp, Δ vs S) | `44,592` (`31,552+13,040`) | `41,411` (`28,634+12,776`, `-7.1%`) | **`32,331`** (`24,903+7,428`, **`-27.5%`**) |
+| Agent KV-Cache Hit Rate | `50.1%` | `47.8%` | **`55.3%`** |
 
-- **Honest Trade-offs**: **P1** delivered the fastest mean E2E (`17,588 ms`, `-15.1%`) and lowest cumulative stall (`1,636 ms`, `-65.0%`) when the shallow 5-message swap stayed under 75% (2/3 trials), but paid **`6` compactor LLM calls** (2 per trial, including unused 60%–74% terminal-turn prewarms) and **`+3.1%`** tokens vs S. **P2** eliminated speculative compactor waste (`3` calls vs P1's `6`, `-50%`), cut 1st-boundary slimming to **`0.20 ms`** (`0` LLM calls), achieved the **lowest total tokens** (`27,609`, **`-4.5%` vs S / `-7.4%` vs P1**), and earned the only `2/2` Recall+Grounding trial (`1/3`) with `0` drift and `0/9` early-file re-reads — at the trade-off of a synchronous L2 compaction at Turn 6 (`5,663 ms` cumulative stall, flat E2E `-0.2%` vs S) after L1 masking deferred pressure below 60% until Stage 3 jumped over 75%.
-- **Scope Caveat**: `contextWindowTokens=5500` is a **controlled micro-benchmark** proving real LLM latency overlap, L1 token savings, and speculative-waste elimination, not a 128k production long-context summarization fidelity test. Full per-trial traces are in [v3 Two-Stage Evaluation](./openspec/changes/archive/2026-12-27-v3-two-stage-observation-masking/evaluation.md).
+- **Honest Trade-offs**: Across all 3 trials per group, **P2** achieved the **lowest total tokens** (`32,331`, **`-27.5%`** vs S and **`-21.9%`** vs P1), **fewest LLM compactor calls** (`5` vs S `7` / P1 `8`), **highest KV-cache hit rate** (`55.3%`), **fastest all-3-trial mean E2E** (`29,258 ms`, `-12.8%` vs S), `3/3` exact offload-pointer Code `pass^3` (vs S `2/3` FAIL), and the only `1/3` strict un-leaked Judge Recall (`0` drift). **P1** edged P2 slightly on all-3-trial mean cumulative stall (`11,883 ms` vs `12,200 ms`, `-24.0%` vs S), but still triggered follow-on `sync_fallback` compactions on all `3/3` trials (`8` LLM calls). Removing Stage-3 prompt leakage also honestly exposed that `deepseek-chat` routinely compresses away fine-grained log tokens (`IdempotencyLockRaceException` / `ord_98421`) across all groups unless it follows the preserved offload pointer (`two_stage #1`).
+- **Scope Caveat**: `contextWindowTokens=5500` (`k=3`) is a **controlled micro-benchmark** with real multi-turn variance (single high-turn outliers occurred once per group: S #3, P1 #2, P2 #1), not a 128k production long-context summarization fidelity test. Full per-trial metrics and per-turn token-ratio traces are in [v3 Two-Stage Evaluation](./openspec/changes/archive/2026-12-27-v3-two-stage-observation-masking/evaluation.md).
 
 ---
 
@@ -127,21 +128,21 @@ Controlled 3-stage long-session comparison (`contextWindowTokens=5500`, `keepRec
 ```text
 mini-release-harness/
 ├── AGENTS.md                           # 24 lines — thin root contract: map, exact commands, Never redlines
-├── src/                                # 6,769 total lines across 12 modules (1 runtime dep: zod)
+├── src/                                # 6,952 total lines across 12 modules (1 runtime dep: zod)
 │   ├── arbiter.ts          (128)       # Zero-tool read-only grounding review, timeout fallback, routing
-│   ├── types.ts            (185)       # Core contracts, reasoning items, SessionEvent & compaction types
+│   ├── types.ts            (215)       # Core contracts, reasoning items, SessionEvent & compaction types
 │   ├── tools.ts            (228)       # 4 hot tools, Turn-0 frozen AGENTS.md loader, safePath, flag guard
 │   ├── dream.ts            (242)       # Offline CoW Dreaming (vN->vN+1, anti-poisoning, Snapshot-per-Session)
 │   ├── cli.ts              (244)       # CLI & `serve` entrypoint, live cache metrics, TTY/non-TTY HITL
 │   ├── provider.ts         (259)       # Chat Completions + Responses API adapters, MockReplay, sanitizer
 │   ├── mcp-bridge.ts       (290)       # Opt-in stdio MCP lazy-loading bridge (2 meta-tools + dynamic HITL)
-│   ├── loop.ts             (311)       # Dual-layer agentLoop, 3x breaker, Turn-1 rebase & post-tool prewarm
+│   ├── loop.ts             (328)       # Dual-layer agentLoop, 3x breaker, Turn-1 rebase & post-tool prewarm
 │   ├── session.ts          (384)       # Append-only JSONL store, crash-orphan heal, seq slicing & resume
-│   ├── context.ts          (981)       # SHA-256 guard, UTF-8 offload, L1 observation masking & smart L2
+│   ├── context.ts         (1117)       # SHA-256 guard, UTF-8 offload, L1 observation masking & smart L2
 │   ├── server.ts          (1207)       # Native node:http multi-session SSE server, TTL rebase, CSRF, async HITL
 │   └── dashboard.ts       (2310)       # Zero-build 3-column bilingual observability & HITL cockpit (HTML/CSS/JS)
-├── tests/                              # 90 deterministic node:test cases across 13 suites (zero API key)
-│   ├── planb.test.ts        (35)       # L1 masking, smart L2 guards, atomic swap, stall telemetry & replay
+├── tests/                              # 91 deterministic node:test cases across 13 suites (zero API key)
+│   ├── planb.test.ts        (36)       # L1 masking, smart L2 guards, atomic swap, stall telemetry & replay
 │   ├── runtime.test.ts      (27)       # Runtime invariants, crash-orphan heal, Turn-1 rebase, breaker & dual protocols
 │   ├── server.test.ts       (11)       # Multi-session SSE/Last-Event-ID, TTL hybrid rebase, CSRF/415/413, HITL
 │   ├── mcp-bridge.test.ts    (5)       # Real stdio MCP handshake, -92.2% prefix overhead, zero drift & HITL

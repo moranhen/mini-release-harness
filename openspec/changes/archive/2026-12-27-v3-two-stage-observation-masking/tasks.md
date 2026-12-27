@@ -8,4 +8,4 @@
 - [x] Add adversarial unit tests in `tests/planb.test.ts` covering L1 invariants & SessionStore replay, `minDroppableRatio`, `prewarmOnToolTurnOnly`, `fallbackPolicy`, and 3-way `--mock` benchmark.
 - [x] Sync living specs in `openspec/specs/{context-compaction,eval-harness}/spec.md` and archive delta specs under `openspec/changes/archive/2026-12-27-v3-two-stage-observation-masking/`.
 - [x] Fix Codex blind-review findings: eliminate Stage-3 recall leakage & enforce exact trial-specific offload pointer check, supply full un-truncated ground-truth fixture files to Judge, add `!steering` guard on `maybePrewarm` + regression test, and add per-turn ratio/prewarm trace observability.
-- [ ] Re-run frozen-code clean 3-way `k=3` live LLM benchmark (`npm run bench:compaction -- --live --k 3`) and update `evaluation.md`, `README.md`, and `README.zh-CN.md`.
+- [x] Re-run frozen-code clean 3-way `k=3` live LLM benchmark (`npm run bench:compaction -- --live --k 3` on `b242112`) and update `evaluation.md`, `README.md`, and `README.zh-CN.md`.

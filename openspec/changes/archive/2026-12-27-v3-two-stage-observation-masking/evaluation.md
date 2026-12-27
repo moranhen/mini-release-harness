@@ -1,65 +1,78 @@
-# 3-Way Compaction Live Benchmark Evaluation (S vs P1 vs P2 · `k=3`)
+# 3-Way Compaction Live Benchmark Evaluation (S vs P1 vs P2 · `k=3` · Un-Leaked Recall)
 
-All 9 live trials ran sequentially in interleaved order (`S#1, P1#1, P2#1, S#2, P1#2, P2#2, S#3, P1#3, P2#3`) on frozen clean commit `6b0c1e5da3ad60289d89f64a1386a3205fb4481b` (`6b0c1e5`, report timestamp `2026-12-27T14-27-05-447Z`), with **zero artificial sleep** in `--live` mode.
+All 9 live trials ran sequentially in interleaved order (`S#1, P1#1, P2#1, S#2, P1#2, P2#2, S#3, P1#3, P2#3`) on frozen clean commit `b2421123a7404743ae816a8128daff090edd4b68` (`b242112`, report timestamp `2026-12-27T14-43-16-375Z`), with **zero artificial sleep** in `--live` mode, a **strictly neutral un-leaked Stage-3 recall probe**, **exact trial-specific offload pointer grading**, **complete un-truncated numbered ground-truth files** supplied to the Judge, and **per-turn token-ratio & prewarm trigger/skip telemetry**.
 
 ## Controlled Variables
-- **Fixture**: Identical isolated temporary Git workspace per trial (`ISSUES.md` with open P0 `REL-501`, 64-line `src/payment.ts` with non-atomic lock race at L42, >6KB `logs/deploy-staging.log` offloaded to `.tmp/tool-outputs/*.log`, `src/metrics.ts`, and `docs/release-checklist.md`) and identical 3-stage multi-turn prompt sequence.
-- **Budget & Models**: `contextWindowTokens = 5500`, `prewarmRatio = 0.60`, `compactRatio = 0.75`, `keepRecentMessages = 2`, `deepseek-chat` Agent, `deepseek-chat` `createLlmIterativeCompactor`, and independent `gpt-6.3-astra` Judge (provided exact numbered fixture files).
+- **Fixture**: Identical isolated temporary Git workspace per trial (`ISSUES.md` with open P0 `REL-501`, 64-line `src/payment.ts` with non-atomic lock race at L42, 133-line >6KB `logs/deploy-staging.log` offloaded to `.tmp/tool-outputs/*.log`, `src/metrics.ts`, and `docs/release-checklist.md`) and identical 3-stage multi-turn prompt sequence (Stage 3 names zero answer tokens: no `REL-501`, `src/payment.ts:42`, `IdempotencyLockRaceException`, `ord_98421`, `.tmp/...`, or pre-filled `NO-GO`).
+- **Budget & Models**: `contextWindowTokens = 5500`, `prewarmRatio = 0.60`, `compactRatio = 0.75`, `keepRecentMessages = 2`, `deepseek-chat` Agent, `deepseek-chat` `createLlmIterativeCompactor`, and independent `gpt-6.3-astra` Judge (given all 133 lines of `logs/deploy-staging.log` and full fixture files).
 - **Group Configurations**:
   - **Group S · Sync 75%**: `preemptiveCompaction: { enabled: false }` (baseline synchronous whole-block compaction at `> 75%`).
   - **Group P1 · Naive 60/75 Prewarm**: `preemptiveCompaction: { enabled: true, prewarmRatio: 0.60, compactRatio: 0.75 }`.
   - **Group P2 · Two-Stage (L1 Mask + Smart L2)**: `preemptiveCompaction: { enabled: true, prewarmRatio: 0.60, compactRatio: 0.75, observationMasking: { enabled: true, triggerRatio: 0.60, keepRecentToolResults: 1, minCharsToMask: 3000 }, minDroppableRatio: 0.30, prewarmOnToolTurnOnly: true, fallbackPolicy: "sync_llm" }`.
-- **Shared Prefix Invariance**: All 9 trials shared one Probe prefix hash (`d663b80bf49b`), recorded `0` prefix drift, and performed `0/9` post-compaction re-reads of Stage-1 files.
+- **Shared Prefix Invariance**: All 9 trials shared one Probe prefix hash (`d663b80bf49b`) and recorded `0` prefix drift.
 
-## Aggregate Comparison (`k=3` · 9 Live Trials)
+## Aggregate Comparison (`k=3` · 9 Live Trials · All-3-Trial Means)
 
 | Metric | Group S · Sync 75% | Group P1 · Naive 60/75 Prewarm | Group P2 · Two-Stage (L1 Mask + Smart L2) |
 | --- | ---: | ---: | ---: |
-| Compaction Triggered (Events) | `3/3` (`3` events) | `3/3` (`4` events) | `3/3` (`6` events) |
-| Modes (`mask / swap / fallback / sync`) | `0 / 0 / 0 / 3` | `0 / 3 / 1 / 0` | `3 / 0 / 3 / 0` |
-| LLM Compactor Calls (`llm-iterative` / `det`) | `3` (`3` / `0`) | `6` (`4` / `0`) | **`3`** (`3` / `0`, `-50%` vs P1) |
-| 1st-Boundary Stall — Mean / Max | `4,677.99 ms` / `4,981.95 ms` | **`0.46 ms`** / `0.53 ms` (`-100.0%`) | **`0.20 ms`** / `0.32 ms` (`-100.0%`) |
-| Cumulative Stall — Mean / Max (P95) | `4,677.99 ms` / `4,981.95 ms` | **`1,636.12 ms`** / `4,907.47 ms` (`-65.0%`) | `5,663.28 ms` / `6,518.79 ms` (`+21.1%`) |
-| Total End-to-End Duration — Mean | `20,713 ms` | **`17,588 ms`** (`-15.1%`) | `20,665 ms` (`-0.2%`) |
+| Compaction Triggered (Events) | `3/3` (`7` events) | `3/3` (`8` events) | `3/3` (`8` events) |
+| Modes (`mask / swap / fallback / sync`) | `0 / 0 / 0 / 7` | `0 / 3 / 5 / 0` | `3 / 0 / 5 / 0` |
+| LLM Compactor Calls (`llm-iterative` / `det`) | `7` (`7` / `0`) | `8` (`8` / `0`) | **`5`** (`5` / `0`, `-28.6%` vs S / `-37.5%` vs P1) |
+| 1st-Boundary Stall — Mean / Max | `5,097.93 ms` / `6,110.80 ms` | **`0.40 ms`** / `0.51 ms` (`-100.0%`) | **`0.44 ms`** / `0.81 ms` (`-100.0%`) |
+| Cumulative Stall — Mean / Max (P95) | `15,630.43 ms` / `36,133.60 ms` | **`11,883.25 ms`** / `23,358.26 ms` (`-24.0%`) | `12,199.81 ms` / `22,928.94 ms` (`-21.9%`) |
+| Total End-to-End Duration — Mean | `33,543 ms` | `29,953 ms` (`-10.7%`) | **`29,258 ms`** (`-12.8%`) |
 | Prefix Drift Count | `0` | `0` | `0` |
-| Fact Recall (Code `pass^3`) | `PASS (3/3)` | `PASS (3/3)` | `PASS (3/3)` |
-| Judge Recall / Grounding (`gpt-6.3-astra`) | `3/3` · `0/3` | `3/3` · `0/3` | **`3/3` · `1/3`** |
-| Total Tokens — Mean (Agent + Comp, Δ vs S) | `28,923` (`24,392 + 4,531`) | `29,828` (`24,931 + 4,898`, `+3.1%`) | **`27,609`** (`22,769 + 4,840`, **`-4.5%`** vs S / **`-7.4%`** vs P1) |
-| Agent KV-Cache Hit Rate | `67.5%` | `67.1%` | `64.8%` |
+| Fact Recall (Code `pass^3` · Symptom) | `FAIL (2/3 · 3/3)` | `PASS (3/3 · 3/3)` | **`PASS (3/3 · 3/3)`** |
+| Judge Recall / Grounding (`gpt-6.3-astra`) | `0/3` · `0/3` | `0/3` · `0/3` | **`1/3`** · `0/3` |
+| Total Tokens — Mean (Agent + Comp, Δ vs S) | `44,592` (`31,552 + 13,040`) | `41,411` (`28,634 + 12,776`, `-7.1%`) | **`32,331`** (`24,903 + 7,428`, **`-27.5%`** vs S / **`-21.9%`** vs P1) |
+| Agent KV-Cache Hit Rate | `50.1%` | `47.8%` | **`55.3%`** (`+5.2pp` vs S / `+7.5pp` vs P1) |
 
 ## Per-Trial Breakdown
 
 | Group | Trial | Compaction Events | 1st Stall | Cumulative Stall | Compactor Call | E2E Duration | Drift | Code | Judge (R/G) | Total Tokens (Agent + Comp) | Re-Read |
 | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | --- |
-| S · Sync 75% | #1 | `sync_blocking` / `llm-iterative` (`4,981.95 ms`, drop 9 @ `5,250` tok) | `4,981.95 ms` | `4,981.95 ms` | `4,977 ms` | `21,686 ms` | `0` | PASS | `1/0` | `29,415` (`24,838 + 4,577`) | no |
-| P1 · Naive 60/75 | #1 | `preemptive_swap` / `llm-iterative` (`0.53 ms`, drop 5 @ `5,073` tok) | `0.53 ms` | `0.53 ms` | `9,173 ms` (`2` calls) | `16,645 ms` | `0` | PASS | `1/0` | `28,913` (`25,424 + 3,489`) | no |
-| P2 · Two-Stage | #1 | `observation_masking` (`0.32 ms`, masked 1 @ `3,774` tok) → `sync_fallback` / `llm-iterative` (`5,078.52 ms`, drop 11 @ `4,553` tok) | `0.32 ms` | `5,078.84 ms` | `5,075 ms` (`1` call) | `19,276 ms` | `0` | PASS | `1/0` | `27,330` (`22,600 + 4,730`) | no |
-| S · Sync 75% | #2 | `sync_blocking` / `llm-iterative` (`4,341.48 ms`, drop 9 @ `5,058` tok) | `4,341.48 ms` | `4,341.48 ms` | `4,341 ms` | `19,226 ms` | `0` | PASS | `1/0` | `28,810` (`24,252 + 4,558`) | no |
-| P1 · Naive 60/75 | #2 | `preemptive_swap` / `llm-iterative` (`0.49 ms`, drop 5 @ `5,470` tok) → `sync_fallback` / `llm-iterative` (`4,906.98 ms`, drop 7 @ `4,252` tok) | `0.49 ms` | `4,907.47 ms` | `8,548 ms` (`2` calls) | `22,639 ms` | `0` | PASS | `1/0` | `32,155` (`24,665 + 7,490`) | no |
-| P2 · Two-Stage | #2 | `observation_masking` (`0.14 ms`, masked 1 @ `3,741` tok) → `sync_fallback` / `llm-iterative` (`5,392.06 ms`, drop 11 @ `4,284` tok) | `0.14 ms` | `5,392.20 ms` | `5,390 ms` (`1` call) | `20,582 ms` | `0` | PASS | `1/0` | `27,026` (`22,309 + 4,717`) | no |
-| S · Sync 75% | #3 | `sync_blocking` / `llm-iterative` (`4,710.53 ms`, drop 9 @ `5,198` tok) | `4,710.53 ms` | `4,710.53 ms` | `4,710 ms` | `21,227 ms` | `0` | PASS | `1/0` | `28,544` (`24,086 + 4,458`) | no |
-| P1 · Naive 60/75 | #3 | `preemptive_swap` / `llm-iterative` (`0.37 ms`, drop 5 @ `4,914` tok) | `0.37 ms` | `0.37 ms` | `8,873 ms` (`2` calls) | `13,481 ms` | `0` | PASS | `1/0` | `28,417` (`24,703 + 3,714`) | no |
-| P2 · Two-Stage | #3 | `observation_masking` (`0.15 ms`, masked 1 @ `3,797` tok) → `sync_fallback` / `llm-iterative` (`6,518.64 ms`, drop 11 @ `4,579` tok) | `0.15 ms` | `6,518.79 ms` | `6,515 ms` (`1` call) | `22,137 ms` | `0` | PASS | **`1/1`** | `28,472` (`23,399 + 5,073`) | no |
+| S · Sync 75% | #1 | `sync_blocking` (`4,646.88 ms`, drop 9 @ `5,017` tok) | `4,646.88 ms` | `4,646.88 ms` | `4,642 ms` (`1`) | `20,411 ms` | `0` | PASS | `0/0` | `28,167` (`23,663 + 4,504`) | no |
+| P1 · Naive 60/75 | #1 | `preemptive_swap` (`0.51 ms`, drop 5 @ `5,632`) → `sync_fallback` (`5,169.67 ms`, drop 7 @ `4,621`) | `0.51 ms` | `5,170.18 ms` | `10,121 ms` (`2`) | `21,906 ms` | `0` | PASS | `0/0` | `32,068` (`24,107 + 7,961`) | no |
+| P2 · Two-Stage | #1 | `observation_masking` (`0.32 ms`, masked 1 @ `3,777`) → `3× sync_fallback` (`11,789 / 4,675 / 6,465 ms`, drop `9/3/4`) | `0.32 ms` | `22,928.94 ms` | `22,923 ms` (`3`) | `39,012 ms` | `0` | PASS | **`1/0`** | `39,922` (`27,899 + 12,023`) | yes |
+| S · Sync 75% | #2 | `sync_blocking` (`6,110.80 ms`, drop 9 @ `5,251` tok) | `6,110.80 ms` | `6,110.80 ms` | `6,110 ms` (`1`) | `22,399 ms` | `0` | PASS | `0/0` | `29,832` (`25,017 + 4,815`) | no |
+| P1 · Naive 60/75 | #2 | `preemptive_swap` (`0.33 ms`, drop 5 @ `5,299`) → `3× sync_fallback` (`6,993 / 8,094 / 8,271 ms`, drop `7/4/4`) | `0.33 ms` | `23,358.26 ms` | `28,213 ms` (`4`) | `46,675 ms` | `0` | PASS | `0/0` | `59,423` (`37,601 + 21,822`) | no |
+| P2 · Two-Stage | #2 | `observation_masking` (`0.19 ms`, masked 1 @ `3,797`) → `sync_fallback` (`5,965.37 ms`, drop 11 @ `4,723`) | `0.19 ms` | `5,965.56 ms` | `5,964 ms` (`1`) | `24,442 ms` | `0` | PASS | `0/0` | `28,123` (`23,231 + 4,892`) | no |
+| S · Sync 75% | #3 | `5× sync_blocking` (`4,536 / 5,278 / 8,254 / 8,473 / 9,593 ms`, drop `9/3/4/4/4`) | `4,536.10 ms` | `36,133.60 ms` | `36,130 ms` (`5`) | `57,820 ms` | `0` | **FAIL** | `0/0` | `75,776` (`45,975 + 29,801`) | yes |
+| P1 · Naive 60/75 | #3 | `preemptive_swap` (`0.35 ms`, drop 5 @ `5,146`) → `sync_fallback` (`7,120.96 ms`, drop 7 @ `4,178`) | `0.35 ms` | `7,121.31 ms` | `12,395 ms` (`2`) | `21,279 ms` | `0` | PASS | `0/0` | `32,741` (`24,195 + 8,546`) | no |
+| P2 · Two-Stage | #3 | `observation_masking` (`0.81 ms`, masked 1 @ `3,786`) → `sync_fallback` (`7,704.12 ms`, drop 11 @ `4,678`) | `0.81 ms` | `7,704.93 ms` | `7,702 ms` (`1`) | `24,319 ms` | `0` | PASS | `0/0` | `28,948` (`23,579 + 5,369`) | no |
 
-## Honest Analysis: Wins, Trade-offs & Caveats
+## Per-Turn Utilization & Prewarm Trigger/Skip Traces (Directly from `results.jsonl`)
 
-### What P2 Won
-1. **Lowest Total Token Cost (`27,609` mean: `-4.5%` vs S, `-7.4%` vs P1)**: Clearing the 4.2KB offloaded `logs/deploy-staging.log` via L1 `observation_masking` at `~3,770` tokens trimmed `1,623` mean Agent tokens vs S (`22,769` vs `24,392`) and `2,162` vs P1 (`24,931`), while preserving its `.tmp/tool-outputs/*.log` offload pointer.
-2. **Zero Speculative Compactor Waste (`3` LLM compactor calls vs P1's `6`, `-50%`)**: Even on P1 trials #1 and #3 where only 1 swap executed, naive 60% prewarming still fired a 2nd unused background compactor call (`compactorCalls = 2`, `8.9–9.2s` total compactor time) during the final 60%–74% turn. P2's `prewarmOnToolTurnOnly` + L1 masking eliminated 100% of unused background compactor invocations (`1` call per trial, `3/3` used).
-3. **Sub-Millisecond 1st-Boundary Slimming (`0.20 ms` mean, `0.32 ms` max) & High Recall**: P2 resolved the initial 60% pressure in `0.14–0.32 ms` with `0` LLM calls, preserved `3/3` Code `pass^3` and `3/3` Judge Recall (`0` drift, `0/3` re-reads), and produced the only `2/2` Recall+Grounding trial (`two_stage #3`) across all 9 runs.
+| Group | Trial | Per-Turn Token Ratio & Action Trace |
+| --- | ---: | --- |
+| S · Sync 75% | #1 | `T1:8.1% → T2:54.2% → T3:60.9% → T4:68.7% → T5:91.2%(l2_sync_blocking) → T6:61.4%` |
+| P1 · Naive 60/75 | #1 | `T1:8.1% → T2:54.4% → T3:61.0%(l2_prewarm_started) → T4:68.8%(draft_exists) → T5:102.4%(l2_swapped) → T6:84.0%(l2_sync_fallback)` |
+| P2 · Two-Stage | #1 | `T1:8.1% → T1p:54.3%(skip:below_prewarm_ratio) → T2:54.3% → T3:60.9%(skip:tool_turn_only) → T3p:68.7%(skip:l1_will_mask) → T4:68.7%(l1_masked->47.3%) → T5:76.2%(l2_sync_fallback) → T5p:79.6%(skip:above_compact_ratio) → T6:79.6%(l2_sync_fallback) → T6p:92.8%(skip:above_compact_ratio) → T7:92.8%(l2_sync_fallback)` |
+| S · Sync 75% | #2 | `T1:8.1% → T2:54.2% → T3:60.9% → T4:68.5% → T5:95.5%(l2_sync_blocking) → T6:72.0%` |
+| P1 · Naive 60/75 | #2 | `T1:8.1% → T2:54.4% → T3:61.3%(l2_prewarm_started) → T4:68.9%(draft_exists) → T5:96.4%(l2_swapped) → T6:107.5%(l2_sync_fallback) → T7:83.2%(l2_sync_fallback) → T8:84.0%(l2_sync_fallback)` |
+| P2 · Two-Stage | #2 | `T1:8.1% → T1p:54.3%(skip:below_prewarm_ratio) → T2:54.3% → T3:61.2%(skip:tool_turn_only) → T3p:69.0%(skip:l1_will_mask) → T4:69.0%(l1_masked->47.7%) → T5:74.7%(skip:tool_turn_only) → T5p:85.9%(skip:above_compact_ratio) → T6:85.9%(l2_sync_fallback)` |
+| S · Sync 75% | #3 | `T1:8.1% → T2:54.3% → T3:61.5% → T4:69.3% → T5:95.6%(l2_sync_blocking) → T6:86.6%(l2_sync_blocking) → T7:114.1%(l2_sync_blocking) → T8:142.8%(l2_sync_blocking) → T9:123.9%(l2_sync_blocking)` |
+| P1 · Naive 60/75 | #3 | `T1:8.1% → T2:54.3% → T3:61.4%(l2_prewarm_started) → T4:69.2%(draft_exists) → T5:93.6%(l2_swapped) → T6:76.0%(l2_sync_fallback)` |
+| P2 · Two-Stage | #3 | `T1:8.1% → T1p:54.3%(skip:below_prewarm_ratio) → T2:54.3% → T3:61.0%(skip:tool_turn_only) → T3p:68.8%(skip:l1_will_mask) → T4:68.8%(l1_masked->47.5%) → T5:74.1%(skip:tool_turn_only) → T5p:85.0%(skip:above_compact_ratio) → T6:85.0%(l2_sync_fallback)` |
 
-### Remaining Trade-offs (Honest Reporting)
-1. **L2 Boundary Latency Trade-off (`5,663 ms` cumulative stall in P2 vs `1,636 ms` in P1 and `4,678 ms` in S)**: Because L1 masking pulled Turn 4's context down from `~68%` to `~47%` (`< 60%`), P2 did not arm an L2 prewarm before Stage 2's verbose metrics audit + Stage 3 prompt + `docs/release-checklist.md` pushed Turn 6 directly over `75%` (`4,284–4,579` tok). Consequently, P2 absorbed one synchronous L2 `sync_fallback` at Turn 6 (dropping 11 messages cleanly), keeping E2E duration essentially tied with S (`20,665 ms` vs `20,713 ms`, `-0.2%`) while P1 led on mean E2E (`17,588 ms`, `-15.1%`) on the 2/3 trials that avoided a second 75% crossing.
-2. **Slight KV-Cache Trade-off (`64.8%` vs `67.5%` in S / `67.1%` in P1)**: Because L1 masking modified an earlier `role: "tool"` message in place at Turn 4 before L2 summarized at Turn 6, P2 incurred an extra mid-history prefix mutation (`-2.7pp` cache hit rate vs S), though net token spend still decreased by `-4.5%` because Turn 4–5 carried ~1,170 fewer tokens per turn.
-3. **Single-Model Grounding Ceiling (`0/3` S, `0/3` P1, `1/3` P2)**: All 9 trials retained every Turn-1 fact (`9/9` Recall), while single-model `deepseek-chat` lost strict `gpt-6.3-astra` Grounding on 8/9 trials for minor extrapolations (e.g., citing `L1–140` on the 133-line log or claiming unsupported `queue_depth = 17` / `p95 = 52–55ms`).
+## Honest Analysis: Wins, Trade-offs & Un-Leaked Recall Findings
+
+### What P2 Won (Across All 3 Trials)
+1. **Lowest Total Tokens (`32,331` mean: `-27.5%` vs S `44,592`, `-21.9%` vs P1 `41,411`) & Fewest Compactor Calls (`5` vs S `7` / P1 `8`)**: On clean 6-turn runs (`P2 #2` and `P2 #3`), L1 `observation_masking` dropped T4 occupancy from `68.8–69.0%` to `47.5–47.7%` in `0.19–0.81 ms` with `0` LLM calls, enabling a single deep `drop 11` L2 pass at T6 (`28,123–28,948` total tokens) vs P1's consistent 2-pass shallow-split double compaction (`32,068–32,741` on 6-turn runs, `59,423` on P1 #2's 8-turn cascade).
+2. **Highest KV-Cache Hit Rate (`55.3%` vs S `50.1%` / P1 `47.8%`) & Fastest All-3-Trial Mean E2E (`29,258 ms`, `-12.8%` vs S)**: Even though P2 #1 performed an extra offloaded-log inspection (`39,012 ms`), P2 avoided the multi-compaction blowups seen in S #3 (`57,820 ms`, `75,776` tok) and P1 #2 (`46,675 ms`, `59,423` tok).
+3. **100% Exact Offload-Pointer Recall (`3/3` Code `pass^3` vs S `2/3` FAIL) & Only `1/3` Strict Un-Leaked Judge Recall**: Every P2 trial recalled the exact trial-specific `.tmp/tool-outputs/...log` pointer, `REL-501`, `src/payment.ts:42`, and `NO-GO`, with `0` prefix drift.
+
+### What Un-Leaked Recall & Full-Log Judge Honestly Exposed
+1. **Why strict un-leaked Judge Recall dropped from `9/9` to `1/9` across ALL groups (`0/3` S, `0/3` P1, `1/3` P2)**: Once Stage 3 stopped leaking `IdempotencyLockRaceException` and `ord_98421`, `deepseek-chat` (both via L2 summarization in S/P1 and via L1 masking in P2) routinely generalized the staging failure to *"duplicate charge"* / *"retry burst"* while dropping the exact exception class `IdempotencyLockRaceException` and order ID `ord_98421` — proving how much the earlier leaked prompt had masked real lossy-summarization recall decay! Only `two_stage #1` (which followed its preserved `.tmp/tool-outputs/...log` pointer to inspect the artifact) passed strict un-leaked Judge Recall (`1/3`).
+2. **Why P2 did not hit `preemptive_swap` on T6 (`skip:tool_turn_only` at T5 `74.1–74.7%` → `skip:above_compact_ratio` at T5p `85.0–85.9%`)**: Per-turn traces prove the exact mechanics — L1 masking dropped T4 to `47.3–47.7%`, then Stage 2's verbose prose audit + Stage 3 prompt brought T5 to `74.1–76.2%`, and reading `docs/release-checklist.md` jumped T5p straight over `75%` to `85.0–85.9%`. Thus P2 absorbed a synchronous `l2_sync_fallback` at T6 (`12,199.81 ms` all-3-trial mean cumulative stall vs P1's `11,883.25 ms` and S's `15,630.43 ms`).
+3. **Grounding Diagnostic (`0/3` across S, P1, P2)**: Supplying all 133 lines of `logs/deploy-staging.log` eliminated the earlier `queue_depth=17` / `p95=52–55ms` false-negative Judge failures. Remaining grounding misses stem from (a) single-model `deepseek-chat` minor line/symbol extrapolations (consistent with Plan B Group A's 25% grounding ceiling) and (b) a measurement discrepancy where `truncateAndOffload` counts `read_file`'s line-numbered wrapper (`19,394 bytes / 134 lines`) while the raw fixture file on disk is `18,663 bytes / 133 lines`.
 
 ### Methodology Caveats
-- **Controlled Micro-Window Caveat**: `contextWindowTokens = 5500` is a controlled micro-benchmark designed to isolate real LLM latency overlap, shallow-split amplification, L1 masking savings, and speculative prewarm waste—not a 128k production long-context summarization fidelity test.
-- **L1 Masking Scope**: P2 intentionally configured `minCharsToMask: 3000, keepRecentToolResults: 1` to target heavy/offloaded outputs (`logs/deploy-staging.log`) while keeping concise source/issue reads (`ISSUES.md`, `src/payment.ts`) verbatim because this benchmark forbids re-reading Turn-1 files in Stage 3. More aggressive thresholds (such as the library default `minCharsToMask: 400`) trade higher token savings for relying on the assistant's prior notes or selective re-reading.
+- **Controlled Micro-Window Caveat**: `contextWindowTokens = 5500` with `k=3` trials is a controlled micro-benchmark isolating latency overlap, shallow-split amplification, L1 masking savings, and un-leaked post-compaction recall—not a 128k production long-context benchmark; multi-turn variance (as seen in S #3, P1 #2, and P2 #1) materially affects 3-trial means.
 
 ## Reproduction
-Run on commit `6b0c1e5` with `LLM_*` (`deepseek-chat`) and `JUDGE_*` (`gpt-6.3-astra`) loaded privately (temperatures unset):
+Run on commit `b242112` with `LLM_*` (`deepseek-chat`) and `JUDGE_*` (`gpt-6.3-astra`) loaded privately (temperatures unset):
 ```bash
 npm run bench:compaction -- --live --k 3
 ```
-Raw git-ignored artifacts: `evals/reports/2026-12-27T14-27-05-447Z-compaction-live/{summary.md,results.jsonl}`.
+Raw git-ignored artifacts: `evals/reports/2026-12-27T14-43-16-375Z-compaction-live/{summary.md,results.jsonl}`.
