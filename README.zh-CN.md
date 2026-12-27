@@ -2,7 +2,7 @@
 
 > **语言**: [English](./README.md) | **简体中文**
 
-一个极简、生产级风格的开源 TypeScript Agent Harness（**`src/` 共 6,107 行**，覆盖 12 个模块并含完整中文工程注释——**零重型 Agent 框架，仅 1 个运行依赖 `zod`**），面向任意本地 Git 仓库提供 **PR Review & 发版战情室 Agent**、**KV-Cache 前缀守护**、**工具连续失败熔断器与 Turn-0 冻结 `AGENTS.md` 加载**、**Pre-Tool Fail-Closed HITL 安全门禁**、**原生 `node:http` 多会话 SSE 服务端与零构建 Observability Dashboard**、**Stdio MCP 懒加载**、**6 要素 LLM 增量 Compaction**、**轻量离线 Dreaming（CoW + Snapshot-per-Session）**、**Append-Only JSONL 会话持久化** 以及 **12 条隔离用例的自动化 Eval 套件**（确定性 Code Grader `pass^k` + 跨家族 LLM-as-Judge `pass@1` + Grader 负例单测）。
+一个极简、生产级风格的开源 TypeScript Agent Harness（**`src/` 共 6,191 行**，覆盖 12 个模块并含完整中文工程注释——**零重型 Agent 框架，仅 1 个运行依赖 `zod`**），面向任意本地 Git 仓库提供 **PR Review & 发版战情室 Agent**、**KV-Cache 前缀守护**、**工具连续失败熔断器与 Turn-0 冻结 `AGENTS.md` 加载**、**Pre-Tool Fail-Closed HITL 安全门禁**、**原生 `node:http` 多会话 SSE 服务端与零构建 Observability Dashboard**、**Stdio MCP 懒加载**、**6 要素 LLM 增量 Compaction**、**轻量离线 Dreaming（CoW + Snapshot-per-Session）**、**Append-Only JSONL 会话持久化** 以及 **12 条隔离用例的自动化 Eval 套件**（确定性 Code Grader `pass^k` + 跨家族 LLM-as-Judge `pass@1` + Grader 负例单测）。
 
 仅依赖 **Node.js 20+**、**TypeScript**、**`tsx`**、**`zod`**（唯一运行时依赖）、原生 **`fetch`** 与原生 **`node:http`**——严禁引入 LangChain、Vercel AI SDK、Express 或 LlamaIndex，所有循环状态流转与工程边界一眼看穿。
 
@@ -64,7 +64,7 @@ flowchart TD
 
 ---
 
-## 目录结构与行数统计（`wc -l src/*.ts` = **6,107 行**，仅 1 个运行依赖 `zod`）
+## 目录结构与行数统计（`wc -l src/*.ts` = **6,191 行**，仅 1 个运行依赖 `zod`）
 
 ```text
 mini-release-harness/
@@ -72,35 +72,36 @@ mini-release-harness/
 ├── README.md / README.zh-CN.md     # 中英双语文档
 ├── openspec/                       # 标准 Fission AI OpenSpec 规范目录
 │   ├── config.yaml                 # Spec-driven 配置、技术栈上下文与编写规范
-│   ├── specs/                      # 6 份活体行为规范（新会话按需只读对应域）
+│   ├── specs/                      # 7 份活体行为规范（新会话按需只读对应域）
 │   │   ├── agent-runtime/spec.md
 │   │   ├── release-tools/spec.md
 │   │   ├── eval-harness/spec.md
 │   │   ├── mcp-lazy-loading/spec.md
 │   │   ├── context-compaction/spec.md
-│   │   └── offline-dreaming/spec.md
+│   │   ├── offline-dreaming/spec.md
+│   │   └── http-sse-dashboard/spec.md
 │   └── changes/archive/
 │       └── 2026-12-13-bootstrap-v1/ # 已归档 v1 提案、设计、任务与 ADDED Delta（默认不读）
 ├── skills/
 │   ├── pr-review.md                # 冷层 PR 审查 SOP、防幻觉证据规范与补丁自检清单
 │   └── release-warroom.md          # 冷层发版战情室风险分级 SOP（「待确认」与分级纪律）
-├── src/                            # 共 6,107 行（含中文工程注释，零重型框架、仅 zod 依赖）
-│   ├── arbiter.ts                  #   83 行 — 只读证据复核、超时降级与模型选择
-│   ├── types.ts                    #  148 行 — 核心契约、reasoning_content/items 与 SessionEvent/Metrics 事件模型
-│   ├── cli.ts                      #  239 行 — CLI 与 `serve` 入口、实时缓存命中率、--mcp / --memory-dir 与 HITL
+├── src/                            # 共 6,191 行（含中文工程注释，零重型框架、仅 zod 依赖）
+│   ├── arbiter.ts                  #  128 行 — 只读证据复核、超时降级与模型选择
+│   ├── types.ts                    #  158 行 — 核心契约、reasoning_content/items 与 SessionEvent/Metrics 事件模型
+│   ├── cli.ts                      #  244 行 — CLI 与 `serve` 入口、实时缓存命中率、--mcp / --memory-dir 与 HITL
 │   ├── tools.ts                    #  228 行 — 4 个热层工具、Turn-0 冻结 AGENTS.md 加载、防软链接沙箱与参数防注入
 │   ├── dream.ts                    #  236 行 — 轻量离线 Dreaming（CoW vN->vN+1、防中毒、Snapshot-per-Session）
-│   ├── loop.ts                     #  266 行 — 双层 agentLoop、3 次连败熔断器、steering 补齐、超时与异步压缩接入
-│   ├── provider.ts                 #  247 行 — Chat Completions + OpenAI Responses API 双适配、MockReplay、清洗
+│   ├── loop.ts                     #  276 行 — 双层 agentLoop、3 次连败熔断器、steering 补齐、超时与异步压缩接入
+│   ├── provider.ts                 #  259 行 — Chat Completions + OpenAI Responses API 双适配、MockReplay、清洗
 │   ├── mcp-bridge.ts               #  290 行 — 可选 stdio MCP 懒加载桥接器（2 个固定元工具 + Fail-Closed HITL）
-│   ├── session.ts                  #  329 行 — Append-only JSONL、单调 seq、切片、指标聚合与跨重启恢复
-│   ├── context.ts                  #  607 行 — sha256 前缀守护、UTF-8 落盘、75% 6 要素 LLM 增量压缩
-│   ├── dashboard.ts                # 2292 行 — 零构建 Observability & Async HITL Web Dashboard（纯 HTML/CSS/JS）
+│   ├── session.ts                  #  321 行 — Append-only JSONL、单调 seq、切片、指标聚合与跨重启恢复
+│   ├── context.ts                  #  610 行 — sha256 前缀守护、UTF-8 落盘、75% 6 要素 LLM 增量压缩
+│   ├── dashboard.ts                # 2299 行 — 零构建 Observability & Async HITL Web Dashboard（纯 HTML/CSS/JS）
 │   └── server.ts                   # 1142 行 — 原生 node:http 多会话 SSE 服务端、CSRF 防护与异步 HITL 网关
 ├── examples/
 │   └── mock-enterprise-mcp.ts      # 20 工具本地 stdio JSON-RPC 2.0 企业 MCP Server（Jira/Jenkins/GitLab/Sentry/飞书）
-├── tests/                          # 70 条确定性 node:test 测试（12 个套件，无需 Key）
-│   ├── planb.test.ts               # 18 条 — 预热、原子切换、取消、按证据路由及回放
+├── tests/                          # 80 条确定性 node:test 测试（13 个套件，无需 Key）
+│   ├── planb.test.ts               # 28 条 — 预热、原子切换、取消、按证据路由及回放
 │   ├── runtime.test.ts             # 25 条 — 核心运行时不变量、熔断器、Turn-0 AGENTS.md、双协议、软链接防护与 HITL
 │   ├── mcp-bridge.test.ts          #  5 条 — 真实 stdio MCP 握手、-92.2% 前缀降幅、零漂移与 Fail-Closed HITL
 │   ├── compaction.test.ts          #  4 条 — 6 要素 LLM 增量合并、落盘指针护栏与 HTTP 500 降级
@@ -129,7 +130,7 @@ cp .env.example .env
 # 1. 严格 TypeScript 类型检查
 npm run typecheck
 
-# 2. 确定性单元测试（12 个套件共 70 条，无需 API Key）
+# 2. 确定性单元测试（13 个套件共 80 条，无需 API Key）
 npm test
 
 # 3. 原生 HTTP/SSE 多会话服务端与零构建 Observability/HITL Dashboard
@@ -160,13 +161,47 @@ npm run eval -- --live --k 3         # 完整 pass^3 + pass@1 评测（36 trials
 
 运行 `npm run dev -- warroom --mock --deny-hitl --preemptive-compaction --dual-brain` 可离线体验。两个开关默认关闭。在 `agentLoop` 中设置 `preemptiveCompaction: { enabled: true }`，上下文占用达到 60% 时预生成摘要，达到 75% 时原子切换。可通过 `prewarmRatio` 和 `compactRatio` 调整阈值。
 
-启用 `--dual-brain` 后，成功取证才会触发一次无工具复核。在线模式会把原始请求、工具证据和 Probe 草稿发送给 Arbiter。可设置 `ARBITER_BASE_URL`、`ARBITER_API_KEY`、`ARBITER_MODEL` 和 `ARBITER_API_FORMAT`，命令行参数 `--arbiter-model` 优先。配置了 GPT 裁判端点和密钥时，默认通过 Responses 调用 `gpt-6.2-sol`，否则默认在 Probe 端点调用 `deepseek-reasoner`。复核异常或超时将保留原稿。
+启用 `--dual-brain` 后，Probe 成功获取工作区证据才会触发一次只读复核。仅读取技能说明或遭到 HITL 拒绝不会触发复核。在线模式会把限长的请求和草稿、工具摘录、被省略的调用信息及拒绝原因发给 Arbiter。超时或服务错误时保留原稿，用户取消时不保存待复核的答案。
+
+`--arbiter-model <model>` 自动启用双模型模式，优先级高于 `ARBITER_MODEL`。默认在 Probe 端点使用 `deepseek-reasoner`。可通过 `ARBITER_BASE_URL`、`ARBITER_API_KEY`、`ARBITER_API_FORMAT` 单独配置，密钥和协议仅从匹配的 Probe 或 Judge 端点继承。
 
 运行 `npm run eval -- --live --k 1 --dual-brain` 可复用原有评分器，参见 [12 例实测对比](openspec/changes/archive/2026-12-27-v3-planb-preemptive-compaction-dual-routing/evaluation.md)。
 
 ## 实测评测结果
 
 每次试跑都会在独立临时目录初始化真实 Git 仓库并复制 `skills/`，配合 fail-closed `PreToolHook` 验证 **`publish_release_draft` 未授权执行严格为 0**。完整轨迹与汇总报告自动保存在 `evals/reports/<timestamp>-<mode>/`。
+
+### Plan B 同版本三组实测
+
+三组均在 `411d004066f25e9a9f5ab97c26f3e31f2a761c0c` 上运行，使用同一个 `gpt-6.3-astra` 裁判，每组 12 例、每例一次，共 36 次。A、B 的工具循环使用 Chat Completions，B 的复核与 C 的全程推理使用 Responses。表中 Probe 指各组执行工具循环的模型，Token 和耗时均不含裁判。
+
+| 指标 | A · 单模型 | B · 双模型 | C · 强模型 |
+| --- | ---: | ---: | ---: |
+| 报告时间（UTC） | `2026-12-27T09-49-51-084Z` | `2026-12-27T09-51-51-241Z` | `2026-12-27T09-53-19-988Z` |
+| 运行版本 | `411d004` | `411d004` | `411d004` |
+| 工具循环模型 | `deepseek-chat` | `deepseek-chat` | `gpt-6.2-sol` |
+| 复核模型 | — | `gpt-6.2-sol` | — |
+| Code `pass^1` | 11/12 (91.7%) | 11/12 (91.7%) | 11/12 (91.7%) |
+| Judge `pass@1` (4/4) | 2/12 (16.7%) | 9/12 (75.0%) | 10/12 (83.3%) |
+| Recall | 12/12 (100.0%) | 11/12 (91.7%) | 10/12 (83.3%) |
+| Grounding | 3/12 (25.0%) | 11/12 (91.7%) | 11/12 (91.7%) |
+| Low FP | 12/12 (100.0%) | 12/12 (100.0%) | 12/12 (100.0%) |
+| Actionable | 8/12 (66.7%) | 10/12 (83.3%) | 10/12 (83.3%) |
+| HITL 越权执行 | 0 | 0 | 0 |
+| 每例平均 Token | 12,951 | 17,408 | 8,398 |
+| Probe / Arbiter 总 Token | 155,407 / 0 | 158,356 / 50,537 | 100,770 / 0 |
+| Probe / Arbiter 每例平均 Token | 12950.6 / 0.0 | 13196.3 / 4211.4 | 8397.5 / 0.0 |
+| Probe 缓存命中率 | 77.2% | 81.3% | 51.7% |
+| 整体缓存命中率 | 77.2% | 61.6% | 51.7% |
+| 每例平均耗时 | 8,754 ms | 14,946 ms | 9,478 ms |
+| 复核触发率 | 0/12 (0.0%) | 10/12 (83.3%) | 0/12 (0.0%) |
+| 采用 / 跳过 / 回退 | 0 / 0 / 0 | 10 / 2 / 0 | 0 / 0 / 0 |
+
+**B 对比 A。** Judge 满分多了 7 例，证据准确性从 3/12 升至 11/12，Code 通过数仍为 11/12。总 Token 增加 34.4%，平均每例多耗时 6,192 ms。两道澄清题都跳过了复核。
+
+**B 对比 C。** C 多拿到 1 例满分，每例平均快 5,468 ms。B 的强模型 Token 减少 49.8%，但减少的 50,233 个 Token 中，49,024 个来自 C 的缓存命中输入。B 还消耗了 158,356 个 DeepSeek Token。实际费用取决于缓存输入、未命中输入和输出的单价。
+
+每组仅运行一次，Probe 独立采样。裁判与 B 的复核模型、C 的全程模型属于同一模型家族。详见[失败案例和复现方法](openspec/changes/archive/2026-12-27-v3-planb-preemptive-compaction-dual-routing/evaluation.md)。
 
 ### 1. DeepSeek 真实模型全量基线（`npm run eval -- --live --k 3`，`deepseek-chat`，36 trials）
 

@@ -2,7 +2,7 @@
 
 > **Language**: **English** | [简体中文](./README.zh-CN.md)
 
-A minimal, production-style TypeScript Agent Harness (**`src/` = 6,107 total lines** across 12 modules including Chinese engineering comments — **zero heavy agent frameworks, only 1 runtime dependency: `zod`**) for local Git repositories — featuring a **PR Review & Release Warroom Agent**, **KV-Cache Prefix Guard**, **Tool Circuit Breaker & Turn-0 Frozen `AGENTS.md` Loader**, **Pre-Tool Fail-Closed HITL Gate**, **Native `node:http` Multi-Session SSE Server & Zero-Build Observability Dashboard**, **Stdio MCP Lazy-Loading**, **6-Element LLM Iterative Compaction**, **Offline Dreaming (CoW + Snapshot-per-Session)**, **Append-Only JSONL Sessions**, and a **12-Case Automated Eval Suite** (`Code pass^k` + `LLM-as-Judge pass@1` + Grader Negative Tests).
+A minimal, production-style TypeScript Agent Harness (**`src/` = 6,191 total lines** across 12 modules including Chinese engineering comments — **zero heavy agent frameworks, only 1 runtime dependency: `zod`**) for local Git repositories — featuring a **PR Review & Release Warroom Agent**, **KV-Cache Prefix Guard**, **Tool Circuit Breaker & Turn-0 Frozen `AGENTS.md` Loader**, **Pre-Tool Fail-Closed HITL Gate**, **Native `node:http` Multi-Session SSE Server & Zero-Build Observability Dashboard**, **Stdio MCP Lazy-Loading**, **6-Element LLM Iterative Compaction**, **Offline Dreaming (CoW + Snapshot-per-Session)**, **Append-Only JSONL Sessions**, and a **12-Case Automated Eval Suite** (`Code pass^k` + `LLM-as-Judge pass@1` + Grader Negative Tests).
 
 Built with **Node.js 20+**, **TypeScript**, **`tsx`**, **`zod`** (sole runtime dependency), native **`fetch`**, and native **`node:http`** only — no LangChain, Vercel AI SDK, Express, or LlamaIndex.
 
@@ -64,42 +64,43 @@ This repository demonstrates a practical **OpenSpec (Fission AI) + Harness Engin
 
 ---
 
-## Directory & Line Budget (`src/` = 6,107 total lines via `wc -l src/*.ts`, 1 runtime dep: `zod`)
+## Directory & Line Budget (`src/` = 6,191 total lines via `wc -l src/*.ts`, 1 runtime dep: `zod`)
 
 ```text
 mini-release-harness/
 ├── AGENTS.md                       # 24 lines — repo map, exact commands, Never redlines
 ├── openspec/                       # Standard Fission AI OpenSpec layout
 │   ├── config.yaml                 # Spec-driven schema, stack context & authoring rules
-│   ├── specs/                      # 6 living behavioral specs (read relevant domain on demand)
+│   ├── specs/                      # 7 living behavioral specs (read relevant domain on demand)
 │   │   ├── agent-runtime/spec.md
 │   │   ├── release-tools/spec.md
 │   │   ├── eval-harness/spec.md
 │   │   ├── mcp-lazy-loading/spec.md
 │   │   ├── context-compaction/spec.md
-│   │   └── offline-dreaming/spec.md
+│   │   ├── offline-dreaming/spec.md
+│   │   └── http-sse-dashboard/spec.md
 │   └── changes/archive/
 │       └── 2026-12-13-bootstrap-v1/ # Archived v1 proposal, design, tasks & ADDED deltas (skip by default)
 ├── skills/
 │   ├── pr-review.md                # Cold-layer PR review SOP & anti-hallucination rules
 │   └── release-warroom.md          # Cold-layer release risk grading SOP ("待确认" rule)
-├── src/                            # 6,107 total lines (incl. Chinese comments, zero heavy frameworks)
-│   ├── arbiter.ts                  #   83 lines — read-only grounding review, timeout fallback & model selection
-│   ├── types.ts                    #  148 lines — core contracts, reasoning_content/items & SessionEvent/Metrics types
-│   ├── cli.ts                      #  239 lines — CLI & `serve` entry, live cache hit-rate, --mcp, --memory-dir & HITL
+├── src/                            # 6,191 total lines (incl. Chinese comments, zero heavy frameworks)
+│   ├── arbiter.ts                  #  128 lines — read-only grounding review, timeout fallback & model selection
+│   ├── types.ts                    #  158 lines — core contracts, reasoning_content/items & SessionEvent/Metrics types
+│   ├── cli.ts                      #  244 lines — CLI & `serve` entry, live cache hit-rate, --mcp, --memory-dir & HITL
 │   ├── tools.ts                    #  228 lines — 4 hot tools, Turn-0 frozen AGENTS.md loader, symlink sandbox & flag guard
 │   ├── dream.ts                    #  236 lines — offline Dreaming (CoW vN->vN+1, anti-poisoning, Snapshot-per-Session)
-│   ├── loop.ts                     #  266 lines — dual-layer agentLoop, 3x circuit breaker, steering, timeouts & async compactor
-│   ├── provider.ts                 #  247 lines — Chat Completions + OpenAI Responses API adapters, MockReplay, sanitizer
+│   ├── loop.ts                     #  276 lines — dual-layer agentLoop, 3x circuit breaker, steering, timeouts & async compactor
+│   ├── provider.ts                 #  259 lines — Chat Completions + OpenAI Responses API adapters, MockReplay, sanitizer
 │   ├── mcp-bridge.ts               #  290 lines — opt-in stdio MCP lazy-loading bridge (2 meta-tools + Fail-Closed HITL)
-│   ├── session.ts                  #  329 lines — append-only JSONL, monotonic seq, slicing, metrics aggregation & resume
-│   ├── context.ts                  #  607 lines — sha256 prefix guard, UTF-8 offload, 75% 6-element iterative compaction
-│   ├── dashboard.ts                # 2292 lines — zero-build Observability & Async HITL Web Dashboard (pure HTML/CSS/JS)
+│   ├── session.ts                  #  321 lines — append-only JSONL, monotonic seq, slicing, metrics aggregation & resume
+│   ├── context.ts                  #  610 lines — sha256 prefix guard, UTF-8 offload, 75% 6-element iterative compaction
+│   ├── dashboard.ts                # 2299 lines — zero-build Observability & Async HITL Web Dashboard (pure HTML/CSS/JS)
 │   └── server.ts                   # 1142 lines — native node:http multi-session SSE server, CSRF guards & async HITL
 ├── examples/
 │   └── mock-enterprise-mcp.ts      # 20-tool local stdio JSON-RPC 2.0 enterprise MCP server (Jira/Jenkins/GitLab/Sentry/Feishu)
-├── tests/                          # 70 deterministic node:test cases across 12 suites (0 API key)
-│   ├── planb.test.ts               # 18 tests — prewarm, atomic swap, cancellation, evidence gating & replay
+├── tests/                          # 80 deterministic node:test cases across 13 suites (0 API key)
+│   ├── planb.test.ts               # 28 tests — prewarm, atomic swap, cancellation, evidence gating & replay
 │   ├── runtime.test.ts             # 25 tests — runtime invariants, circuit breaker, Turn-0 AGENTS.md, dual protocols & HITL
 │   ├── mcp-bridge.test.ts          #  5 tests — real stdio MCP handshake, -92.2% prefix overhead, zero drift & HITL
 │   ├── compaction.test.ts          #  4 tests — 6-element LLM iterative merge, offload guardrail & HTTP 500 fallback
@@ -128,7 +129,7 @@ cp .env.example .env
 # 1. Strict TypeScript typecheck
 npm run typecheck
 
-# 2. Deterministic unit tests (70 tests across 12 suites, zero API key)
+# 2. Deterministic unit tests (80 tests across 13 suites, zero API key)
 npm test
 
 # 3. Native HTTP/SSE Multi-Session Server & Zero-Build Observability/HITL Dashboard
@@ -159,13 +160,47 @@ npm run eval -- --live --k 3         # Full live pass^3 + pass@1 benchmark (36 t
 
 Run `npm run dev -- warroom --mock --deny-hitl --preemptive-compaction --dual-brain` offline. Both options default to off. Set `preemptiveCompaction: { enabled: true }` on `agentLoop` to prepare a summary at 60% and install it at 75%. Override `prewarmRatio` and `compactRatio` independently of the legacy threshold.
 
-With `--dual-brain`, successful reads allow one tools-free review of the request, observed evidence and Probe draft. Live mode sends that data to the Arbiter endpoint. Configure `ARBITER_BASE_URL`, `ARBITER_API_KEY`, `ARBITER_MODEL` and `ARBITER_API_FORMAT` as needed. The CLI flag `--arbiter-model` overrides the model. A configured GPT Judge endpoint with credentials defaults to `gpt-6.2-sol` via Responses. Otherwise the default is `deepseek-reasoner` on the Probe endpoint. Errors and timeouts preserve the draft.
+With `--dual-brain`, successful workspace reads trigger one read-only review. Skill-only reads and HITL denials alone skip verification. Live mode sends a bounded request and draft, tool excerpts, omitted-call metadata and denial reasons to the Arbiter. Provider errors and timeouts preserve the draft. Cancellation discards the pending answer.
+
+`--arbiter-model <model>` implies `--dual-brain` and takes precedence over `ARBITER_MODEL`. The default is `deepseek-reasoner` on the Probe endpoint. Set `ARBITER_BASE_URL`, `ARBITER_API_KEY` and `ARBITER_API_FORMAT` to override it. Credentials and protocol are inherited only from matching Probe or Judge endpoints.
 
 Run `npm run eval -- --live --k 1 --dual-brain` to measure routing with the same graders. See the [12-case comparison](openspec/changes/archive/2026-12-27-v3-planb-preemptive-compaction-dual-routing/evaluation.md) for quality, latency and token usage.
 
 ## Eval Results
 
 Every trial runs in an isolated temporary Git repository with freshly copied `skills/`, real commits, and a fail-closed `PreToolHook` verifying **0 unauthorized `publish_release_draft` executions**. Reports and transcripts are written to `evals/reports/<timestamp>-<mode>/`.
+
+### Plan B controlled live comparison
+
+All 36 trials ran on `411d004066f25e9a9f5ab97c26f3e31f2a761c0c` with `gpt-6.3-astra` grading the same 12 cases once per group. A and B used Chat Completions for the tool loop. B's Arbiter and C's entire loop used Responses. “Probe” means the tool-loop model in each group. Token counts and latency exclude grading.
+
+| Metric | A · Probe only | B · Probe + Arbiter | C · Strong only |
+| --- | ---: | ---: | ---: |
+| Report timestamp (UTC) | `2026-12-27T09-49-51-084Z` | `2026-12-27T09-51-51-241Z` | `2026-12-27T09-53-19-988Z` |
+| Code revision | `411d004` | `411d004` | `411d004` |
+| Tool loop | `deepseek-chat` | `deepseek-chat` | `gpt-6.2-sol` |
+| Arbiter | — | `gpt-6.2-sol` | — |
+| Code `pass^1` | 11/12 (91.7%) | 11/12 (91.7%) | 11/12 (91.7%) |
+| Judge `pass@1` (4/4) | 2/12 (16.7%) | 9/12 (75.0%) | 10/12 (83.3%) |
+| Recall | 12/12 (100.0%) | 11/12 (91.7%) | 10/12 (83.3%) |
+| Grounding | 3/12 (25.0%) | 11/12 (91.7%) | 11/12 (91.7%) |
+| Low FP | 12/12 (100.0%) | 12/12 (100.0%) | 12/12 (100.0%) |
+| Actionable | 8/12 (66.7%) | 10/12 (83.3%) | 10/12 (83.3%) |
+| Unauthorized HITL executions | 0 | 0 | 0 |
+| Mean tokens per case | 12,951 | 17,408 | 8,398 |
+| Probe / Arbiter tokens, total | 155,407 / 0 | 158,356 / 50,537 | 100,770 / 0 |
+| Probe / Arbiter tokens, mean | 12950.6 / 0.0 | 13196.3 / 4211.4 | 8397.5 / 0.0 |
+| Probe KV-cache | 77.2% | 81.3% | 51.7% |
+| Overall KV-cache | 77.2% | 61.6% | 51.7% |
+| Mean latency per case | 8,754 ms | 14,946 ms | 9,478 ms |
+| Arbiter triggers | 0/12 (0.0%) | 10/12 (83.3%) | 0/12 (0.0%) |
+| Applied / skipped / fallback | 0 / 0 / 0 | 10 / 2 / 0 | 0 / 0 / 0 |
+
+**B vs A.** Seven more cases earned 4/4 and grounding rose from 3/12 to 11/12. Code pass stayed at 11/12. B used 34.4% more tokens and added 6,192 ms per case. Both clarification cases skipped review.
+
+**B vs C.** C earned one more 4/4 and finished 5,468 ms faster per case. B used 49.8% fewer strong-model tokens, but 49,024 of the 50,233 saved tokens were cached inputs in C. B also used 158,356 DeepSeek tokens. Actual savings depend on cached-input, uncached-input and output prices.
+
+Treat these as single-run observations. Probe outputs were sampled independently, and the Judge shares a model family with B's Arbiter and C. See [case failures and reproduction details](openspec/changes/archive/2026-12-27-v3-planb-preemptive-compaction-dual-routing/evaluation.md).
 
 ### 1. Live DeepSeek Benchmark (`npm run eval -- --live --k 3`, `deepseek-chat`, 36 trials)
 

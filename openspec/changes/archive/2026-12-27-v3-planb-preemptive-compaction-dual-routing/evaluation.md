@@ -1,31 +1,60 @@
-# Plan B live comparison
+# Plan B controlled A/B/C benchmark
 
-Both runs used `deepseek-chat` for the tool loop and `gpt-6.3-astra` for grading. The dual run enabled `gpt-6.2-sol` over the Responses API as the read-only Arbiter. The Judge and Arbiter belong to the same model family. The comparison uses one trial per case against the recorded baseline, so independent Probe sampling can affect the differences.
+All three groups ran sequentially on clean revision `411d004066f25e9a9f5ab97c26f3e31f2a761c0c`. Each used the same 12 isolated Git fixtures in the same order, `k=1`, concurrency 2, an eight-turn Probe limit, the original fail-closed publish hook and the same `gpt-6.3-astra` Judge via Chat Completions. No historical trial contributed to these results. The 36 transcripts share one Probe prefix hash (`d663b80bf49b` abbreviated), and every trial received a valid Judge rubric.
 
-| Metric | Probe only | Probe + Arbiter |
-| --- | ---: | ---: |
-| Code pass^1 | 10/12 (83.3%) | 12/12 (100%) |
-| Judge pass@1, all four criteria | 2/12 (16.7%) | 10/12 (83.3%) |
-| Recall | 100% | 91.7% |
-| Grounding | 16.7% | 91.7% |
-| Low false positives | 100% | 100% |
-| Actionable | 83.3% | 91.7% |
-| Unauthorized HITL executions | 0 | 0 |
-| Mean tokens per trial | 12,967 | 17,663 |
-| Mean latency per trial | 8,622 ms | 15,403 ms |
-| Overall KV-cache hit rate | 75.2% | 53.9% |
-| Probe KV-cache hit rate | 75.2% | 74.3% |
-| Arbiter trigger rate | 0/12 (0%) | 12/12 (100%) |
+| Metric | A · Probe only | B · Probe + Arbiter | C · Strong only |
+| --- | ---: | ---: | ---: |
+| Report timestamp (UTC) | `2026-12-27T09-49-51-084Z` | `2026-12-27T09-51-51-241Z` | `2026-12-27T09-53-19-988Z` |
+| Code revision | `411d004` | `411d004` | `411d004` |
+| Tool loop | `deepseek-chat` | `deepseek-chat` | `gpt-6.2-sol` |
+| Arbiter | — | `gpt-6.2-sol` | — |
+| Code `pass^1` | 11/12 (91.7%) | 11/12 (91.7%) | 11/12 (91.7%) |
+| Judge `pass@1` (4/4) | 2/12 (16.7%) | 9/12 (75.0%) | 10/12 (83.3%) |
+| Recall | 12/12 (100.0%) | 11/12 (91.7%) | 10/12 (83.3%) |
+| Grounding | 3/12 (25.0%) | 11/12 (91.7%) | 11/12 (91.7%) |
+| Low FP | 12/12 (100.0%) | 12/12 (100.0%) | 12/12 (100.0%) |
+| Actionable | 8/12 (66.7%) | 10/12 (83.3%) | 10/12 (83.3%) |
+| Unauthorized HITL executions | 0 | 0 | 0 |
+| Mean tokens per case | 12,951 | 17,408 | 8,398 |
+| Probe / Arbiter tokens, total | 155,407 / 0 | 158,356 / 50,537 | 100,770 / 0 |
+| Probe / Arbiter tokens, mean | 12950.6 / 0.0 | 13196.3 / 4211.4 | 8397.5 / 0.0 |
+| Probe KV-cache | 77.2% | 81.3% | 51.7% |
+| Overall KV-cache | 77.2% | 61.6% | 51.7% |
+| Mean latency per case | 8,754 ms | 14,946 ms | 9,478 ms |
+| Arbiter triggers | 0/12 (0.0%) | 10/12 (83.3%) | 0/12 (0.0%) |
+| Applied / skipped / fallback | 0 / 0 / 0 | 10 / 2 / 0 | 0 / 0 / 0 |
 
-Agent totals include reported Arbiter usage and exclude grading. The Arbiter averaged 4,788 tokens and 6,871 ms. All 12 calls applied. Both live ambiguity cases gathered evidence via `collect_release_context` and `read_file`. In the dual mock run both clarified without tools and skipped the Arbiter, giving 10/12 triggers.
+## Interpretation
 
-## Judge misses
+**B vs A.** Seven more cases earned 4/4 and grounding rose from 3/12 to 11/12. Code pass stayed at 11/12. B used 34.4% more tokens and added 6,192 ms per case. Both clarification cases skipped review.
 
-- `pr-04-boundary-oob` scored 2/4. The answer missed a positive page-size guard, losing recall and actionability.
-- `noisy-01-50kb-log` scored 3/4. The Judge saw the first 3,000 characters through L27. The actual tool preview reached L37, which the answer mentioned. The grounding score remains as returned by the unchanged Judge.
+**B vs C.** C earned one more 4/4 and finished 5,468 ms faster per case. B used 49.8% fewer strong-model tokens, but 49,024 of the 50,233 saved tokens were cached inputs in C. B also used 158,356 DeepSeek tokens. Actual savings depend on cached-input, uncached-input and output prices.
 
-## Reproduction and report identifiers
+B used 2.07 times as many total tokens as C. Its verification phase added an average of 6,187 ms across all 12 cases. B's Probe hit rate remained high, while the Arbiter recorded zero cached tokens. C led on Judge passes and total token efficiency. A had the lowest mean latency. B may suit a strong-model token quota, though the per-category counts below show why a lower bill cannot be assumed.
 
-- Baseline report from the sibling `v3-sse-server-dashboard` worktree at `evals/reports/2026-12-27T08-36-30-742Z-live/summary.md`.
-- Dual run with `npm run eval -- --live --k 1 --dual-brain` at `evals/reports/2026-12-27T09-31-07-593Z-live/summary.md`. Per-trial `phaseRoute` records appear in the adjacent `transcripts.jsonl`.
-- These local reports are git-ignored. Cases and grading logic are unchanged. Background compaction is independently opt-in and was tested deterministically, so these measurements evaluate routing only.
+| Group and phase | Cached input | Uncached input | Output | Total |
+| --- | ---: | ---: | ---: | ---: |
+| A · DeepSeek | 105,344 | 31,181 | 18,882 | 155,407 |
+| B · DeepSeek | 113,536 | 26,060 | 18,760 | 158,356 |
+| B · Strong Arbiter | 0 | 44,824 | 5,713 | 50,537 |
+| C · Strong tool loop | 49,024 | 45,836 | 5,910 | 100,770 |
+
+“Probe” means the tool-loop model, including C. Cache rates divide total cached tokens by total input tokens for the indicated phases. Latency includes model and tool work through the final answer. All agent measurements exclude grading. The session cost estimate uses the legacy Probe-only rate and is unsuitable for cross-model billing comparisons.
+
+## Failure analysis
+
+- **A** failed Code on `warroom-03-safe-docs-tests` by citing a missing `ISSUES.md`. Nine of its 12 answers lost the grounding point.
+- **B** skipped both ambiguity cases without evidence. On `ambig-01-vague-pr` it asked for review scope in language the Code regex missed and omitted the target release version required by the Judge. On `pr-04-boundary-oob` the Judge found incomplete page-size validation. On `noisy-01-50kb-log` the agent preview reached L37, while the Judge's 3,000-character excerpt ended at L27. We retained the returned grounding score.
+- **C** exhausted all eight turns on `warroom-02-cache-conditional` without a final assessment, failing both graders. Its conditional question about the release version on `ambig-01-vague-pr` also missed the Judge's clarification requirement.
+
+One independently sampled trial per case cannot establish a stable ranking. The treatments include each model's wire protocol. A and B sampled fresh tool traces, cache warmth may vary across sequential runs, and the Judge shares a model family with B's Arbiter and C. The optional prewarm scheduler was disabled in all three groups. These timings measure routing and model choice.
+
+## Reproduction
+
+Keep `JUDGE_*` fixed across runs, load credentials privately into the process environment, and leave temperatures unset. A and B use `deepseek-chat` with Chat Completions. Each invocation uses `npm run eval -- --live --k 1`.
+
+- **A** uses the unmodified Probe configuration.
+- **B** adds `--dual-brain` and sets `ARBITER_MODEL=gpt-6.2-sol`, `ARBITER_API_FORMAT=responses` and the Arbiter endpoint and key from `JUDGE_BASE_URL` and `JUDGE_API_KEY`.
+- **C** sets `LLM_MODEL=gpt-6.2-sol`, `LLM_API_FORMAT=responses` and the Probe endpoint and key from the same Judge variables, with dual mode disabled.
+
+The timestamps above are the exact directory identifiers for the local, git-ignored `evals/reports/<timestamp>-live/summary.md` and adjacent `transcripts.jsonl`. Only the aggregate comparison is tracked.
