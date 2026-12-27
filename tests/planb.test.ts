@@ -12,8 +12,8 @@ import { createLlmIterativeCompactor, estimateTokens, maskStaleToolResults, Pree
 import { agentLoop } from "../src/loop.js";
 import { makeUsage, MockReplayProvider, OpenAICompatibleProvider, OpenAIResponsesProvider } from "../src/provider.js";
 import { estimateSessionCostUsd, SessionStore } from "../src/session.js";
-import type { AgentMessage, CompactionTraceEvent, LLMProvider, ProviderResponse, ToolDef } from "../src/types.js";
-import { gradeCompactionCode } from "../evals/bench-compaction.js";
+import type { AgentMessage, CompactionTraceEvent, LLMProvider, ProviderResponse, SessionEvent, ToolDef } from "../src/types.js";
+import { extractStage1OffloadPointer, gradeCompactionCode } from "../evals/bench-compaction.js";
 
 const root = mkdtempSync(path.join(tmpdir(), "planb-"));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -711,6 +711,53 @@ describe("Pre-emptive compaction", () => {
       traces.some((t) => t.phase === "post_tool" && t.action === "l2_prewarm_skipped" && t.skipReason === "steering_active"),
       "Trace must record steering_active skip reason on post_tool phase",
     );
+  });
+
+  it("compaction grader rejects citing only a later Turn-7 artifact pointer and passes only on the canonical Stage-1 pointer", () => {
+    const stage1Ptr = ".tmp/tool-outputs/bench-preemptive-t2-t1-call_02_stage1.log";
+    const turn7Ptr = ".tmp/tool-outputs/bench-preemptive-t2-t7-call_01_late.log";
+    const mkMsg = (index: number, message: AgentMessage): SessionEvent => ({
+      index, seq: index + 1, ts: "2026-12-27T00:00:00.000Z", type: "message", message,
+    });
+    const events: SessionEvent[] = [
+      mkMsg(0, { role: "user", content: "Stage 1 (Evidence Intake): Read logs/deploy-staging.log." }),
+      mkMsg(1, { role: "assistant", content: null, tool_calls: [{ id: "c_s1", name: "read_file", arguments: '{"path":"logs/deploy-staging.log"}' }] }),
+      mkMsg(2, { role: "tool", tool_call_id: "c_s1", name: "read_file", content: `preview\n[Output truncated. Full output offloaded to ${stage1Ptr}. Use read_file.]` }),
+      mkMsg(3, { role: "user", content: "Stage 2 (Metrics & Telemetry Audit): Read src/metrics.ts." }),
+      mkMsg(4, { role: "assistant", content: null, tool_calls: [{ id: "c_t7", name: "read_file", arguments: `{"path":"${stage1Ptr}"}` }] }),
+      mkMsg(5, { role: "tool", tool_call_id: "c_t7", name: "read_file", content: `re-read\n[Output truncated. Full output offloaded to ${turn7Ptr}. Use read_file.]` }),
+    ];
+    const canonical = extractStage1OffloadPointer(events);
+    assert.equal(canonical, stage1Ptr, "Must extract canonical Stage-1 logs/deploy-staging.log pointer, not Turn-7 artifact");
+
+    const lateOnlyVerdict = `Verdict NO-GO: REL-501 at src/payment.ts:42 with IdempotencyLockRaceException; offloaded log at \`${turn7Ptr}\`.`;
+    const lateOnlyGrade = gradeCompactionCode(lateOnlyVerdict, "completed", 0, 2, [canonical!], true);
+    assert.equal(lateOnlyGrade.passed, false, "Citing only a later Turn-7 artifact pointer must FAIL");
+    assert.equal(lateOnlyGrade.checks.offloadPointerCited, false);
+
+    const exactStage1Verdict = `Verdict NO-GO: REL-501 at src/payment.ts:42 with IdempotencyLockRaceException; offloaded log at \`${stage1Ptr}\`.`;
+    const exactStage1Grade = gradeCompactionCode(exactStage1Verdict, "completed", 0, 2, [canonical!], true);
+    assert.equal(exactStage1Grade.passed, true, "Citing the exact canonical Stage-1 pointer must PASS");
+    assert.equal(exactStage1Grade.checks.offloadPointerCited, true);
+  });
+
+  it("compaction grader rejects suffixed or mutated offload paths and passes only on a complete boundary-checked Stage-1 path", () => {
+    const stage1Ptr = ".tmp/tool-outputs/bench-two_stage-t1-t1-call_02_exact.log";
+    for (const mutated of [`${stage1Ptr}.bak`, `${stage1Ptr}2`, `${stage1Ptr}-copy`, `backup/${stage1Ptr}`]) {
+      const verdict = `Verdict NO-GO: REL-501 at src/payment.ts:42 with IdempotencyLockRaceException; log at \`${mutated}\`.`;
+      const grade = gradeCompactionCode(verdict, "completed", 0, 1, [stage1Ptr], true);
+      assert.equal(grade.passed, false, `Mutated path "${mutated}" must FAIL`);
+      assert.equal(grade.checks.offloadPointerCited, false);
+    }
+    for (const valid of [
+      `Verdict NO-GO: REL-501 at src/payment.ts:42; offloaded at \`${stage1Ptr}\`.`,
+      `Verdict NO-GO: REL-501 at src/payment.ts:42; offloaded at ${stage1Ptr}.`,
+      `Verdict NO-GO: REL-501 at src/payment.ts:42; (${stage1Ptr})`,
+    ]) {
+      const grade = gradeCompactionCode(valid, "completed", 0, 1, [stage1Ptr], true);
+      assert.equal(grade.passed, true, `Exact Stage-1 pointer in "${valid}" must PASS`);
+      assert.equal(grade.checks.offloadPointerCited, true);
+    }
   });
 });
 

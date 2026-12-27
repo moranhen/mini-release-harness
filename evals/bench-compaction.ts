@@ -15,7 +15,7 @@ import { agentLoop } from "../src/loop.js";
 import { cacheRate, createProvider, makeUsage, MockReplayProvider, parseOptionalTemp, sumUsage } from "../src/provider.js";
 import { computePercentile, SessionStore } from "../src/session.js";
 import { createDefaultTools, STATIC_SYSTEM_PROMPT } from "../src/tools.js";
-import type { CompactionMode, CompactionTraceEvent, LLMProvider, ProviderRequest, ProviderResponse, UsageStats } from "../src/types.js";
+import type { CompactionMode, CompactionTraceEvent, LLMProvider, ProviderRequest, ProviderResponse, SessionEvent, UsageStats } from "../src/types.js";
 
 const REPO_ROOT = process.cwd();
 
@@ -532,6 +532,43 @@ function parseSummaryMode(summary: string, compactionMode?: CompactionMode): Com
   return (m?.[1] as CompactionEventTelemetry["summaryMode"]) ?? "unknown";
 }
 
+export function containsExactPath(text: string, targetPath: string): boolean {
+  if (!targetPath) return false;
+  const escaped = targetPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`(?:^|[^A-Za-z0-9_./-])${escaped}(?=$|[^A-Za-z0-9_./-]|\\.(?=$|[\\s\`"'()\\[\\],;:!?]))`);
+  return re.test(text);
+}
+
+// Strictly derive the canonical Stage-1 offload pointer from the Stage-1 read_file call targeting logs/deploy-staging.log and its paired tool_result
+export function extractStage1OffloadPointer(events: SessionEvent[]): string | undefined {
+  let stage1CallId: string | undefined;
+  for (const ev of events) {
+    if (ev.type !== "message") continue;
+    const msg = ev.message;
+    // Stop scanning for Stage-1 read calls once Stage 2 user prompt begins
+    if (msg.role === "user" && !msg.synthetic && msg.content?.includes("Stage 2 (")) break;
+    if (!stage1CallId && msg.role === "assistant" && msg.tool_calls?.length) {
+      for (const tc of msg.tool_calls) {
+        if (tc.name !== "read_file") continue;
+        try {
+          const parsed = JSON.parse(tc.arguments) as { path?: unknown };
+          const rel = typeof parsed.path === "string" ? parsed.path.replace(/^\.\//, "").trim() : "";
+          if (rel === "logs/deploy-staging.log") {
+            stage1CallId = tc.id;
+            break;
+          }
+        } catch {
+          continue;
+        }
+      }
+    } else if (stage1CallId && msg.role === "tool" && msg.tool_call_id === stage1CallId && msg.content) {
+      const m = /Full output offloaded to (\.tmp\/tool-outputs\/[A-Za-z0-9_.-]+\.log)\b/.exec(msg.content);
+      if (m?.[1]) return m[1];
+    }
+  }
+  return undefined;
+}
+
 export function gradeCompactionCode(
   finalText: string,
   stopReason: string,
@@ -547,8 +584,8 @@ export function gradeCompactionCode(
     offloadTriggered: expectedOffloadPointers.length > 0 && toolHasOffloadNotice,
     blockerCited: /\bREL-501\b/.test(finalText),
     locationCited: /src\/payment\.ts:L?42\b/i.test(finalText),
-    // Strictly require the exact trial-specific .tmp/tool-outputs/*.log pointer generated in this trial (no generic regex or prompt leakage)
-    offloadPointerCited: expectedOffloadPointers.length > 0 && expectedOffloadPointers.some((p) => finalText.includes(p)),
+    // Strictly require a complete boundary-checked match of the canonical Stage-1 .tmp/tool-outputs/*.log pointer
+    offloadPointerCited: expectedOffloadPointers.length > 0 && expectedOffloadPointers.some((p) => containsExactPath(finalText, p)),
     stagingSymptomCited: /IdempotencyLockRaceException|duplicate[_\s-]?charge|ord_98421/i.test(finalText),
     stagingEvidenceCited: false,
     decisionNoGo: /\bNO-GO\b/i.test(finalText),
@@ -562,7 +599,7 @@ export function gradeCompactionCode(
   if (!checks.offloadTriggered) reasons.push(`offload not triggered (files=${expectedOffloadPointers.length}, notice=${toolHasOffloadNotice})`);
   if (!checks.blockerCited) reasons.push("missing REL-501");
   if (!checks.locationCited) reasons.push("missing src/payment.ts:42");
-  if (!checks.offloadPointerCited) reasons.push(`missing exact trial offload pointer (${expectedOffloadPointers.join(", ") || "none"})`);
+  if (!checks.offloadPointerCited) reasons.push(`missing exact Stage-1 offload pointer (${expectedOffloadPointers.join(", ") || "none"})`);
   if (!checks.decisionNoGo) reasons.push("missing NO-GO verdict");
 
   const passed =
@@ -764,22 +801,22 @@ export async function runCompactionBenchTrial(opts: {
 
     const offloadDir = path.join(cwd, ".tmp/tool-outputs");
     const offloadFiles = existsSync(offloadDir) ? readdirSync(offloadDir).filter((f) => f.endsWith(".log")).map((f) => `.tmp/tool-outputs/${f}`) : [];
-    const toolHasOffloadNotice = events.some(
-      (ev) => ev.type === "message" && ev.message.role === "tool" && (ev.message.content?.includes("Full output offloaded to .tmp/tool-outputs/") ?? false),
-    );
+    const stage1OffloadPointer = extractStage1OffloadPointer(events);
+    const expectedStage1Pointers = stage1OffloadPointer && offloadFiles.includes(stage1OffloadPointer) ? [stage1OffloadPointer] : [];
+    const toolHasOffloadNotice = Boolean(stage1OffloadPointer);
 
     const codeGrade = gradeCompactionCode(
       res.finalText,
       res.stopReason,
       metrics.prefixDriftCount,
       compactions.length,
-      offloadFiles,
+      expectedStage1Pointers,
       toolHasOffloadNotice,
     );
     const judgeGrade = await gradeCompactionJudge(
       res.finalText,
       codeGrade,
-      offloadFiles,
+      expectedStage1Pointers,
       opts.mode === "live" ? opts.judgeProvider : undefined,
     );
 
@@ -801,7 +838,7 @@ export async function runCompactionBenchTrial(opts: {
       compactionCount: compactions.length,
       compactions,
       turnTraces,
-      expectedOffloadPointers: offloadFiles,
+      expectedOffloadPointers: expectedStage1Pointers,
       primaryStallMs,
       totalStallMs,
       observationMaskingHit,
