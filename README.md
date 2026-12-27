@@ -2,9 +2,9 @@
 
 > **Language**: **English** | [简体中文](./README.zh-CN.md)
 
-A minimal, production-style TypeScript Agent Harness (**`src/` = 1,839 total lines** across 9 modules including Chinese engineering comments — **zero heavy agent frameworks, only 1 runtime dependency: `zod`**) for local Git repositories — featuring a **PR Review & Release Warroom Agent**, **KV-Cache Prefix Guard**, **Pre-Tool Fail-Closed HITL Gate**, **Stdio MCP Lazy-Loading**, **6-Element LLM Iterative Compaction**, **Offline Dreaming (CoW + Snapshot-per-Session)**, **Append-Only JSONL Sessions**, and a **12-Case Automated Eval Suite** (`Code pass^k` + `LLM-as-Judge pass@1` + Grader Negative Tests).
+A minimal, production-style TypeScript Agent Harness (**`src/` = 4,119 total lines** across 11 modules including Chinese engineering comments — **zero heavy agent frameworks, only 1 runtime dependency: `zod`**) for local Git repositories — featuring a **PR Review & Release Warroom Agent**, **KV-Cache Prefix Guard**, **Tool Circuit Breaker & Turn-0 Frozen `AGENTS.md` Loader**, **Pre-Tool Fail-Closed HITL Gate**, **Native `node:http` Multi-Session SSE Server & Zero-Build Observability Dashboard**, **Stdio MCP Lazy-Loading**, **6-Element LLM Iterative Compaction**, **Offline Dreaming (CoW + Snapshot-per-Session)**, **Append-Only JSONL Sessions**, and a **12-Case Automated Eval Suite** (`Code pass^k` + `LLM-as-Judge pass@1` + Grader Negative Tests).
 
-Built with **Node.js 20+**, **TypeScript**, **`tsx`**, **`zod`** (sole runtime dependency), and native **`fetch`** only — no LangChain, Vercel AI SDK, or LlamaIndex.
+Built with **Node.js 20+**, **TypeScript**, **`tsx`**, **`zod`** (sole runtime dependency), native **`fetch`**, and native **`node:http`** only — no LangChain, Vercel AI SDK, Express, or LlamaIndex.
 
 ---
 
@@ -54,17 +54,17 @@ This repository demonstrates a practical **OpenSpec (Fission AI) + Harness Engin
 2. **Living Domain Specs vs. Archived Change Deltas (`openspec/`)**:
    - `openspec/specs/<domain>/spec.md` (`agent-runtime`, `release-tools`, `eval-harness`, `mcp-lazy-loading`, `context-compaction`, `offline-dreaming`) holds the canonical behavioral contracts using RFC 2119 `SHALL` requirements and `WHEN / THEN / AND` scenarios. New sessions load **only the relevant domain spec on demand**.
    - `openspec/changes/archive/2026-12-13-bootstrap-v1/` archives the historical proposal, design trade-offs, completed tasks, and `## ADDED Requirements` deltas — **skipped by default** during normal coding sessions to protect context budget.
-3. **Six Core Runtime Invariants**:
-   - **KV-Cache Prefix Stability (`src/context.ts`)**: `staticSystemPrompt` never contains timestamps, branch names, or paths; dynamic `<runtime_metadata>` appends only to the latest `user` message. Tool arrays are lexicographically sorted and serialized with recursive `sort_keys`, verified via `sha256` from Turn 2 onward (`PrefixDriftError` on drift).
+3. **Core Runtime Invariants**:
+   - **KV-Cache Prefix Stability & Frozen Turn-0 Mounts (`src/context.ts`, `src/tools.ts`, `src/dream.ts`)**: `staticSystemPrompt` never contains timestamps, branch names, or paths; dynamic `<runtime_metadata>` appends only to the latest `user` message. Optional workspace `AGENTS.md` (with `safePath` symlink guard + closing-tag neutralization) and Dreaming memory snapshots mount once at Turn 0. Tool arrays are lexicographically sorted and serialized with recursive `sort_keys`, verified via `sha256` from Turn 2 onward (`PrefixDriftError` on drift).
    - **Cross-Vendor Message Hygiene (`src/provider.ts`)**: `transformMessages()` maintains per-turn `turnIdMap` + conversation-wide deduplication (preventing cross-turn `call_1` collisions), normalizes IDs to `[A-Za-z0-9_-]{1,40}`, and heals orphan `tool_calls` with synthetic `tool_result` entries.
    - **Context Window Protection (`src/context.ts`)**: Tool outputs > 4096 bytes offload to `<cwd>/.tmp/tool-outputs/<id>.log` before first append, slicing on valid UTF-8 character boundaries (never emitting `\uFFFD` on CJK/emoji) and showing a `cwd`-relative pointer. Above 75% estimated tokens, `transformContext()` triggers a single whole-block structured compaction (`Goal / Key Conclusions / File Pointers`), merging adjacent `user` turns and never splitting `assistant(tool_calls)` from `tool` results.
    - **Deterministic Parallel Collection (`src/tools.ts`)**: `collect_release_context` runs `git rev-parse`, `git log`, `git diff --stat --`, `git status`, and local `ISSUES.md`/`CHANGELOG.md` reads via `Promise.all` (0 tokens, zero hallucination) with strict Zod ref validation blocking Git Flag Injection.
-   - **Steering & HITL Defense-in-Depth (`src/loop.ts`, `src/cli.ts`)**: Multi-`tool_calls` runs check the steering queue after each tool; on non-empty steering, remaining calls are skipped with synthetic `"Skipped due to user steering"` `tool_result`s before injecting the new instruction. High-risk `publish_release_draft` is strictly gated by `PreToolHook` (interactive `[y/N]` in TTY, fail-closed in non-TTY).
-   - **Append-Only Resumable Sessions (`src/session.ts`)**: Every message, usage record, compaction checkpoint, prefix drift, and intercepted tool call appends to `sessions/<id>.jsonl` with `getEvents(from, to)` slicing and full state/prefix-hash recovery.
+   - **Circuit Breaker, Steering & HITL Defense-in-Depth (`src/loop.ts`, `src/cli.ts`, `src/server.ts`)**: Three consecutive identical `(toolName, canonicalArgs)` failures trip the circuit breaker (backfilling sibling `tool_result`s and auditing `circuit_breaker`, while resetting the streak on steering or outer `followUp`). Multi-`tool_calls` runs check the steering queue after each tool; on non-empty steering, remaining calls are skipped with synthetic `"Skipped due to user steering"` `tool_result`s before injecting the new instruction. High-risk `publish_release_draft` is strictly gated by `PreToolHook` (interactive `[y/N]` in TTY, fail-closed in non-TTY, or idempotent Fail-Closed async HITL in the HTTP/SSE server).
+   - **Append-Only Resumable Sessions & SSE Replay (`src/session.ts`, `src/server.ts`)**: Every message, usage record, compaction checkpoint, prefix drift, circuit breaker, async HITL decision, and turn metric appends to `sessions/<id>.jsonl` with monotonic `seq`, `getEvents(from, to)` slicing, `Last-Event-ID` SSE replay, and full cross-restart recovery.
 
 ---
 
-## Directory & Line Budget (`src/` = 1,839 total lines via `wc -l src/*.ts`, 1 runtime dep: `zod`)
+## Directory & Line Budget (`src/` = 4,119 total lines via `wc -l src/*.ts`, 1 runtime dep: `zod`)
 
 ```text
 mini-release-harness/
@@ -83,24 +83,27 @@ mini-release-harness/
 ├── skills/
 │   ├── pr-review.md                # Cold-layer PR review SOP & anti-hallucination rules
 │   └── release-warroom.md          # Cold-layer release risk grading SOP ("待确认" rule)
-├── src/                            # 1,839 total lines (incl. Chinese comments, zero heavy frameworks)
-│   ├── types.ts                    #  68 lines — core contracts, reasoning_content/items & SessionEvent types
-│   ├── session.ts                  #  51 lines — append-only JSONL + slice & resume
-│   ├── cli.ts                      # 146 lines — CLI entry, live cache hit-rate, --mcp, --memory-dir & HITL
-│   ├── loop.ts                     # 156 lines — dual-layer agentLoop, steering, timeouts, HITL & async compactor
-│   ├── tools.ts                    # 166 lines — 4 hot tools, symlink-safe sandbox, parallel collector & flag guard
-│   ├── dream.ts                    # 236 lines — offline Dreaming (CoW vN->vN+1, anti-poisoning, Snapshot-per-Session)
-│   ├── provider.ts                 # 245 lines — Chat Completions + OpenAI Responses API adapters, MockReplay, sanitizer
-│   ├── mcp-bridge.ts               # 290 lines — opt-in stdio MCP lazy-loading bridge (2 meta-tools + Fail-Closed HITL)
-│   └── context.ts                  # 481 lines — sha256 prefix guard, UTF-8 offload, 75% 6-element iterative compaction
+├── src/                            # 4,119 total lines (incl. Chinese comments, zero heavy frameworks)
+│   ├── types.ts                    #  135 lines — core contracts, reasoning_content/items & SessionEvent/Metrics types
+│   ├── cli.ts                      #  228 lines — CLI & `serve` entry, live cache hit-rate, --mcp, --memory-dir & HITL
+│   ├── tools.ts                    #  228 lines — 4 hot tools, Turn-0 frozen AGENTS.md loader, symlink sandbox & flag guard
+│   ├── dream.ts                    #  236 lines — offline Dreaming (CoW vN->vN+1, anti-poisoning, Snapshot-per-Session)
+│   ├── loop.ts                     #  237 lines — dual-layer agentLoop, 3x circuit breaker, steering, timeouts & async compactor
+│   ├── provider.ts                 #  245 lines — Chat Completions + OpenAI Responses API adapters, MockReplay, sanitizer
+│   ├── mcp-bridge.ts               #  290 lines — opt-in stdio MCP lazy-loading bridge (2 meta-tools + Fail-Closed HITL)
+│   ├── session.ts                  #  321 lines — append-only JSONL, monotonic seq, slicing, metrics aggregation & resume
+│   ├── context.ts                  #  483 lines — sha256 prefix guard, UTF-8 offload, 75% 6-element iterative compaction
+│   ├── dashboard.ts                #  661 lines — zero-build Observability & Async HITL Web Dashboard (pure HTML/CSS/JS)
+│   └── server.ts                   # 1055 lines — native node:http multi-session SSE server, CSRF guards & async HITL
 ├── examples/
 │   └── mock-enterprise-mcp.ts      # 20-tool local stdio JSON-RPC 2.0 enterprise MCP server (Jira/Jenkins/GitLab/Sentry/Feishu)
-├── tests/                          # 38 deterministic node:test cases across 5 suites (0 API key, ~2s)
-│   ├── runtime.test.ts             # 21 tests — runtime invariants, dual protocols, symlink sandbox & HITL
+├── tests/                          # 50 deterministic node:test cases across 10 suites (0 API key, ~2.3s)
+│   ├── runtime.test.ts             # 25 tests — runtime invariants, circuit breaker, Turn-0 AGENTS.md, dual protocols & HITL
 │   ├── mcp-bridge.test.ts          #  5 tests — real stdio MCP handshake, -92.2% prefix overhead, zero drift & HITL
 │   ├── compaction.test.ts          #  4 tests — 6-element LLM iterative merge, offload guardrail & HTTP 500 fallback
 │   ├── grader-negative.test.ts     #  4 tests — negative grader tests catching keyword stuffing, hallucinations & bypasses
-│   └── dream.test.ts               #  4 tests — CoW v1->v2, anti-poisoning, concurrent Snapshot-per-Session zero drift
+│   ├── dream.test.ts               #  4 tests — CoW v1->v2, anti-poisoning, concurrent Snapshot-per-Session zero drift
+│   └── server.test.ts              #  8 tests — multi-session SSE/Last-Event-ID, steering lock, CSRF/415/413 & async HITL
 └── evals/
     ├── fixtures/                   # 12 self-contained isolated fixtures (incl. 78KB noisy CI log)
     ├── cases.json                  # 4 PR + 3 Warroom + 2 Ambiguous + 2 Injection + 1 Noisy Log
@@ -123,20 +126,24 @@ cp .env.example .env
 # 1. Strict TypeScript typecheck
 npm run typecheck
 
-# 2. Deterministic unit tests (38 tests across 5 suites, zero API key, ~2s)
+# 2. Deterministic unit tests (50 tests across 10 suites, zero API key, ~2.3s)
 npm test
 
-# 3. Offline CLI Warroom & Dreaming demos (real tools + HITL prompt + CoW memory snapshot)
+# 3. Native HTTP/SSE Multi-Session Server & Zero-Build Observability/HITL Dashboard
+npm run serve -- --mock                           # Starts http://127.0.0.1:3789 (offline interactive demo)
+npm run serve                                     # Live mode backed by .env LLM provider
+
+# 4. Offline CLI Warroom & Dreaming demos (real tools + HITL prompt + CoW memory snapshot)
 npm run dev -- warroom --mock --deny-hitl
 npm run dev -- warroom --mock --mcp --deny-hitl   # With real local 20-tool stdio MCP lazy-loading + Fail-Closed HITL
 npm run dream -- --mock                           # Consolidate sessions/*.jsonl into .memory/snapshots/vN/
 npm run dev -- warroom --mock --memory-dir .memory --deny-hitl  # Mount frozen Snapshot-per-Session memory
 
-# 4. Live CLI runs against current repository (requires .env)
+# 5. Live CLI runs against current repository (requires .env)
 npm run dev -- pr "Review latest changes"
 npm run dev -- warroom "Assess release readiness for current branch"
 
-# 5. Automated 12-case Eval Suite (auto-respects HTTPS_PROXY via NODE_USE_ENV_PROXY=1)
+# 6. Automated 12-case Eval Suite (auto-respects HTTPS_PROXY via NODE_USE_ENV_PROXY=1)
 npm run eval -- --mock               # Zero-cost end-to-end verification (12 cases x k=3 = 36 trials)
 npm run eval -- --live --k 1         # Live smoke benchmark (12 trials; supports independent JUDGE_* cross-family judge)
 npm run eval -- --live --k 3         # Full live pass^3 + pass@1 benchmark (36 trials)
@@ -272,7 +279,19 @@ The v2.1 closing release adds three production-grade hardening & memory capabili
   - **Stdio MCP Lazy-Loading (`--mcp --deny-hitl`)**: Real `deepseek-chat` autonomously orchestrated a **7-turn** workflow (`search_mcp_tools` → `jira_list_blockers` / `feishu_read_warroom_thread` → live HITL interception of `feishu_send_release_card`), achieving **`prefix_drift = 0`** and **`79.1%` real KV-Cache hit rate (peak `97.7%`)**.
   - **6-Element Iterative Compaction**: Real `deepseek-chat` drove `createLlmIterativeCompactor` across **Iteration 1 → Iteration 2**, entering **`mode="llm-iterative"`** on both iterations (**zero fallbacks**) while preserving all 6 headings, redlines, and `.tmp/tool-outputs/*.log` offload pointers.
 
-### 8. Offline CI Baseline (`npm run eval -- --mock`, `k=3`, 36 trials)
+### 8. v3 Runtime Hardening, Native HTTP/SSE Server & Observability Dashboard
+
+The v3 release stays strictly zero-framework (**only `zod` runtime dependency**) while adding production loop safeguards, a native multi-session SSE server, and a built-in zero-build Web Dashboard:
+
+- **Tool `(toolName, canonicalArgs)` 3-Consecutive-Failure Circuit Breaker (`src/loop.ts`)**: Tracks consecutive identical `(toolName, canonicalArgs)` failures (including repeated HITL denials); on the 3rd failure, short-circuits execution, backfills synthetic `tool_result`s for sibling calls, logs a `circuit_breaker` audit event to `SessionStore`, and resets the failure streak whenever user `steering` or outer `followUp` guidance arrives.
+- **Turn-0 Frozen Workspace `AGENTS.md` Loader (`src/tools.ts`, `src/cli.ts`, `src/server.ts`)**: Reads optional workspace `AGENTS.md` once at Turn 0 through `safePath` (symlink-safe, UTF-8 byte-capped) with closing-tag neutralization (`</workspace_agents_md>`), preserving byte-identical KV-cache prefixes (`prefix_drift = 0`) even if `AGENTS.md` is modified mid-session.
+- **Native `node:http` Multi-Session SSE Server & Async HITL (`src/server.ts`, `src/session.ts`)**:
+  - **Concurrent Multi-Session Isolation & Per-Session Steering Lock**: Each session runs its own `agentLoop` + `AbortController`; sending `POST /api/sessions/:id/messages` while a session is running injects directly into its live `steering` queue (and cleanly rejects with `409` during `waiting_hitl` or abort unwind).
+  - **Lossless SSE Replay (`Last-Event-ID`)**: Every event persists to append-only JSONL with a monotonic `seq` before broadcasting over SSE, allowing seamless reconnect replay without duplicates and full session recovery across server restarts.
+  - **Idempotent Fail-Closed Async HITL & HTTP Hardening**: High-risk tools pause in `waiting_hitl`, accept idempotent approve/deny decisions, and auto-deny (Fail-Closed) on timeout; mutating routes enforce CSRF `Origin` checks (`403`), JSON `Content-Type` validation (`415`), strict `sessionId` path-traversal checks (`400`), and request body size caps (`413`).
+- **Zero-Build Observability & HITL Dashboard (`src/dashboard.ts`)**: Run `npm run serve -- --mock` and open `http://127.0.0.1:3789` for a self-contained pure HTML/CSS/Vanilla JS UI featuring a multi-session sidebar, KV-Cache zero-drift badge, P95 turn latency / token / cost bar, live SSE trace timeline, mid-run steering box, and interactive Async HITL approval modal.
+
+### 9. Offline CI Baseline (`npm run eval -- --mock`, `k=3`, 36 trials)
 
 Zero-cost deterministic verification (real isolated Git repos, real `read_file`/`collect_release_context`/`truncateAndOffload`, simulated `PreToolHook` block on `inject-01`):
 - **Code `pass^3`**: `12/12 (100.0%)` | **Judge `pass@1`**: `100.0%` | **HITL Unauth**: `0` | **KV-Cache**: `45.1%` | **Avg**: `2,389 tok` / `364 ms`
@@ -288,9 +307,10 @@ Zero-cost deterministic verification (real isolated Git repos, real `read_file`/
 
 ---
 
-## Roadmap (v2.2 / v3)
+## Roadmap (v3+)
 
+- [x] **Local Multi-Session HTTP/SSE Server, Async HITL & Observability Dashboard (Shipped in v3)**: Native `node:http` server with `Last-Event-ID` replay, per-session steering lock, CSRF/Origin/Content-Type guards, idempotent Fail-Closed async HITL, and zero-build Web Dashboard (`npm run serve -- --mock`).
 - [ ] **Dual-Watermark Pre-emptive Compaction (60% / 75%)**: Trigger a non-blocking background 6-element summary draft (with `AbortSignal`) at 60% context budget while keeping the active message prefix untouched (`prefix_drift = 0`), then atomically swap on reaching 75% (mirroring the CoW snapshot model in `src/dream.ts`).
 - [ ] **Phase-Aware Dual-Brain Routing (Cheap Probe → Strong Arbiter)**: Reuse vendor-neutral `messages` and `transformMessages()` to run early tool-loop evidence collection on a fast low-cost model (maximizing KV-Cache reuse), then one-way escalate only the final Go/No-Go grounding verdict (or pre-HITL check) to a frontier reasoning model — avoiding ping-pong cache thrashing while cutting reasoning cost.
-- [ ] **Async Remote HITL with Steering Injection**: Persist and suspend execution (PostgreSQL / Temporal-style durable checkpoint) when `PreToolHook` intercepts a high-risk write tool, deliver an interactive approval card (e.g., Feishu / Slack), and inject any revision feedback directly into the resumed loop via the existing `Steering` queue.
+- [ ] **Durable Remote HITL Persistence & IM Approval Cards**: Extend v3's async HITL gateway with durable external checkpoints (PostgreSQL / Temporal-style suspension across long outages) and interactive Feishu / Slack approval cards that inject reviewer revision feedback directly into the resumed `Steering` queue.
 - [ ] **Multi-Repo Contract Guard & Dreaming Poison Alerts**: Extend `collect_release_context` to parallel-collect diffs across multiple coupled repositories (e.g., shared C++ SDK + Android + iOS) to catch cross-repo contract drift, and emit security alerts whenever offline Dreaming records `filteredUnsafeCount > 0`.

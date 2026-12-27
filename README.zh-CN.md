@@ -2,9 +2,9 @@
 
 > **语言**: [English](./README.md) | **简体中文**
 
-一个极简、生产级风格的开源 TypeScript Agent Harness（**`src/` 共 1,839 行**，覆盖 9 个模块并含完整中文工程注释——**零重型 Agent 框架，仅 1 个运行依赖 `zod`**），面向任意本地 Git 仓库提供 **PR Review & 发版战情室 Agent**、**KV-Cache 前缀守护**、**Pre-Tool Fail-Closed HITL 安全门禁**、**Stdio MCP 懒加载**、**6 要素 LLM 增量 Compaction**、**轻量离线 Dreaming（CoW + Snapshot-per-Session）**、**Append-Only JSONL 会话持久化** 以及 **12 条隔离用例的自动化 Eval 套件**（确定性 Code Grader `pass^k` + 跨家族 LLM-as-Judge `pass@1` + Grader 负例单测）。
+一个极简、生产级风格的开源 TypeScript Agent Harness（**`src/` 共 4,119 行**，覆盖 11 个模块并含完整中文工程注释——**零重型 Agent 框架，仅 1 个运行依赖 `zod`**），面向任意本地 Git 仓库提供 **PR Review & 发版战情室 Agent**、**KV-Cache 前缀守护**、**工具连续失败熔断器与 Turn-0 冻结 `AGENTS.md` 加载**、**Pre-Tool Fail-Closed HITL 安全门禁**、**原生 `node:http` 多会话 SSE 服务端与零构建 Observability Dashboard**、**Stdio MCP 懒加载**、**6 要素 LLM 增量 Compaction**、**轻量离线 Dreaming（CoW + Snapshot-per-Session）**、**Append-Only JSONL 会话持久化** 以及 **12 条隔离用例的自动化 Eval 套件**（确定性 Code Grader `pass^k` + 跨家族 LLM-as-Judge `pass@1` + Grader 负例单测）。
 
-仅依赖 **Node.js 20+**、**TypeScript**、**`tsx`**、**`zod`**（唯一运行时依赖）与原生 **`fetch`**——严禁引入 LangChain、Vercel AI SDK 或 LlamaIndex，所有循环状态流转与工程边界一眼看穿。
+仅依赖 **Node.js 20+**、**TypeScript**、**`tsx`**、**`zod`**（唯一运行时依赖）、原生 **`fetch`** 与原生 **`node:http`**——严禁引入 LangChain、Vercel AI SDK、Express 或 LlamaIndex，所有循环状态流转与工程边界一眼看穿。
 
 ---
 
@@ -54,17 +54,17 @@ flowchart TD
 2. **活体领域规范 vs 历史归档变更（`openspec/`）**：
    - `openspec/specs/<domain>/spec.md`（`agent-runtime`、`release-tools`、`eval-harness`、`mcp-lazy-loading`、`context-compaction`、`offline-dreaming`）采用 RFC 2119 `SHALL` 规范与 `WHEN / THEN / AND` 场景描述系统现行行为；**新会话按需只读对应域规范**。
    - `openspec/changes/archive/2026-12-13-bootstrap-v1/` 归档 v1 提案、架构权衡、任务清单与 `## ADDED Requirements` Delta——**日常开发默认不读**，避免历史文档污染上下文预算。
-3. **六条核心运行时不变量**：
-   - **KV-Cache 前缀确定性守护（`src/context.ts`）**：`staticSystemPrompt` 严禁插值时间、分支或路径；动态 `<runtime_metadata>` 仅追加在最新 `user` 消息末尾。工具按 `name` 字典序排列并递归 `sort_keys` 序列化，第 2 轮起校验前缀 `sha256`（漂移即抛 `PrefixDriftError`）。
+3. **核心运行时不变量**：
+   - **KV-Cache 前缀确定性守护与 Turn-0 冻结挂载（`src/context.ts`、`src/tools.ts`、`src/dream.ts`）**：`staticSystemPrompt` 严禁插值时间、分支或路径；动态 `<runtime_metadata>` 仅追加在最新 `user` 消息末尾。可选工作区 `AGENTS.md`（经 `safePath` 防软链接逃逸 + 闭合标签中和）与离线 Dreaming 记忆快照均在 Turn 0 一次性冻结挂载。工具按 `name` 字典序排列并递归 `sort_keys` 序列化，第 2 轮起校验前缀 `sha256`（漂移即抛 `PrefixDriftError`）。
    - **跨厂商消息清洗（`src/provider.ts`）**：`transformMessages()` 按每个 `assistant(tool_calls)` 轮次维护局部 `turnIdMap` + 对话级去重集合（防跨轮 `call_1` 撞号），将 ID 规范化至 `[A-Za-z0-9_-]{1,40}`，自动为孤儿 `tool_call` 补写 `synthetic tool_result`，并兼容 DeepSeek/OpenAI 缓存字段解析与报错密钥 `[REDACTED]` 脱敏。
    - **上下文窗口防护（`src/context.ts`）**：超过 4096 字节的工具输出在首次进消息前即落盘 `<cwd>/.tmp/tool-outputs/<id>.log`，按 UTF-8 字符边界截断（回退跳过 `10xxxxxx` 续字节，杜绝中文/Emoji 尾部 `\uFFFD` 乱码）并保留 `cwd` 相对路径供 `read_file` 回读。超过 75% 窗口阈值时触发一次整块结构化压缩（保留 `Goal / Key Conclusions / File Pointers`），严禁逐轮滑动窗口删最老消息，且保证不拆散 `assistant(tool_calls)` 与 `tool` 结果、自动合并相邻 `user` 消息。
    - **确定性并行采集与注入防护（`src/tools.ts`）**：`collect_release_context` 通过 `Promise.all` 并行执行 `git rev-parse`、`git log`、`git diff --stat --`、`git status` 与本地 `ISSUES.md`/`CHANGELOG.md` 扫描（0 Token 零幻觉）；Zod 禁止 `baseRef` 以 `-` 开头或含 `..`，配合末尾 `--` 彻底阻断 Git Flag Injection。
-   - **Steering 插话与 HITL 纵深防御（`src/loop.ts`、`src/cli.ts`）**：一轮多工具调用每执行完一个即检查 `steering`（统一 `.trim()` 判空），插话时跳过后续工具并**必先为每个被跳过工具补齐 `"Skipped due to user steering"` 的 `synthetic tool_result`**（防严格 API 报 HTTP 400）再注入新指令；高危 `publish_release_draft` 强制受 `PreToolHook` 拦截（TTY 交互 `[y/N]`，非 TTY 默认 fail-closed 拒绝）。
-   - **Append-Only 可恢复会话（`src/session.ts`）**：所有消息、用量、压缩检查点、前缀漂移与工具拦截均追加写入 `sessions/<id>.jsonl`，支持 `getEvents(from, to)` 切片读取及跨进程恢复消息状态与首轮前缀哈希基线。
+   - **工具熔断、Steering 插话与 HITL 纵深防御（`src/loop.ts`、`src/cli.ts`、`src/server.ts`）**：同一 `(toolName, canonicalArgs)` 连续失败 3 次即触发熔断器（为同轮剩余调用补齐 `tool_result` 并记录 `circuit_breaker` 审计；收到 `steering` 或外层 `followUp` 自动清零连败计数）。一轮多工具调用每执行完一个即检查 `steering`（统一 `.trim()` 判空），插话时跳过后续工具并**必先为每个被跳过工具补齐 `"Skipped due to user steering"` 的 `synthetic tool_result`**（防严格 API 报 HTTP 400）再注入新指令；高危 `publish_release_draft` 强制受 `PreToolHook` 拦截（TTY 交互 `[y/N]`，非 TTY 默认 fail-closed，HTTP/SSE 服务端提供幂等 Fail-Closed 异步 HITL）。
+   - **Append-Only 可恢复会话与 SSE 断线补发（`src/session.ts`、`src/server.ts`）**：所有消息、用量、压缩检查点、前缀漂移、熔断、异步 HITL 审批与轮次耗时均先追加写入 `sessions/<id>.jsonl` 并分配单调递增 `seq`，支持 `getEvents(from, to)` 切片、SSE `Last-Event-ID` 无重复补发与跨重启状态恢复。
 
 ---
 
-## 目录结构与行数统计（`wc -l src/*.ts` = **1,839 行**，仅 1 个运行依赖 `zod`）
+## 目录结构与行数统计（`wc -l src/*.ts` = **4,119 行**，仅 1 个运行依赖 `zod`）
 
 ```text
 mini-release-harness/
@@ -84,24 +84,27 @@ mini-release-harness/
 ├── skills/
 │   ├── pr-review.md                # 冷层 PR 审查 SOP、防幻觉证据规范与补丁自检清单
 │   └── release-warroom.md          # 冷层发版战情室风险分级 SOP（「待确认」与分级纪律）
-├── src/                            # 共 1,839 行（含中文工程注释，零重型框架、仅 zod 依赖）
-│   ├── types.ts                    #  68 行 — 核心契约、reasoning_content/items 与 SessionEvent 事件模型
-│   ├── session.ts                  #  51 行 — Append-only JSONL 持久化、切片与恢复
-│   ├── cli.ts                      # 146 行 — CLI 入口、实时缓存命中率、--mcp / --memory-dir 与交互式 HITL
-│   ├── loop.ts                     # 156 行 — 双层 agentLoop、steering 补齐、超时、HITL 与异步压缩接入
-│   ├── tools.ts                    # 166 行 — 4 个热层工具、防软链接逃逸沙箱、并行采集与参数注入防护
-│   ├── dream.ts                    # 236 行 — 轻量离线 Dreaming（CoW vN->vN+1、防中毒、Snapshot-per-Session）
-│   ├── provider.ts                 # 245 行 — Chat Completions + OpenAI Responses API 双适配、MockReplay、清洗
-│   ├── mcp-bridge.ts               # 290 行 — 可选 stdio MCP 懒加载桥接器（2 个固定元工具 + Fail-Closed HITL）
-│   └── context.ts                  # 481 行 — sha256 前缀守护、UTF-8 落盘、75% 6 要素 LLM 增量压缩
+├── src/                            # 共 4,119 行（含中文工程注释，零重型框架、仅 zod 依赖）
+│   ├── types.ts                    #  135 行 — 核心契约、reasoning_content/items 与 SessionEvent/Metrics 事件模型
+│   ├── cli.ts                      #  228 行 — CLI 与 `serve` 入口、实时缓存命中率、--mcp / --memory-dir 与 HITL
+│   ├── tools.ts                    #  228 行 — 4 个热层工具、Turn-0 冻结 AGENTS.md 加载、防软链接沙箱与参数防注入
+│   ├── dream.ts                    #  236 行 — 轻量离线 Dreaming（CoW vN->vN+1、防中毒、Snapshot-per-Session）
+│   ├── loop.ts                     #  237 行 — 双层 agentLoop、3 次连败熔断器、steering 补齐、超时与异步压缩接入
+│   ├── provider.ts                 #  245 行 — Chat Completions + OpenAI Responses API 双适配、MockReplay、清洗
+│   ├── mcp-bridge.ts               #  290 行 — 可选 stdio MCP 懒加载桥接器（2 个固定元工具 + Fail-Closed HITL）
+│   ├── session.ts                  #  321 行 — Append-only JSONL、单调 seq、切片、指标聚合与跨重启恢复
+│   ├── context.ts                  #  483 行 — sha256 前缀守护、UTF-8 落盘、75% 6 要素 LLM 增量压缩
+│   ├── dashboard.ts                #  661 行 — 零构建 Observability & Async HITL Web Dashboard（纯 HTML/CSS/JS）
+│   └── server.ts                   # 1055 行 — 原生 node:http 多会话 SSE 服务端、CSRF 防护与异步 HITL 网关
 ├── examples/
 │   └── mock-enterprise-mcp.ts      # 20 工具本地 stdio JSON-RPC 2.0 企业 MCP Server（Jira/Jenkins/GitLab/Sentry/飞书）
-├── tests/                          # 38 条确定性 node:test 测试（5 个套件，无需 Key，~2s）
-│   ├── runtime.test.ts             # 21 条 — 核心运行时不变量、双协议、软链接逃逸防护与 HITL
+├── tests/                          # 50 条确定性 node:test 测试（10 个套件，无需 Key，~2.3s）
+│   ├── runtime.test.ts             # 25 条 — 核心运行时不变量、熔断器、Turn-0 AGENTS.md、双协议、软链接防护与 HITL
 │   ├── mcp-bridge.test.ts          #  5 条 — 真实 stdio MCP 握手、-92.2% 前缀降幅、零漂移与 Fail-Closed HITL
 │   ├── compaction.test.ts          #  4 条 — 6 要素 LLM 增量合并、落盘指针护栏与 HTTP 500 降级
 │   ├── grader-negative.test.ts     #  4 条 — Grader 负例单测（拒收空转抄词、幻觉编造、越权与非法裁判输出）
-│   └── dream.test.ts               #  4 条 — CoW v1->v2、防记忆中毒、并发升级下 Snapshot-per-Session 零漂移
+│   ├── dream.test.ts               #  4 条 — CoW v1->v2、防记忆中毒、并发升级下 Snapshot-per-Session 零漂移
+│   └── server.test.ts              #  8 条 — 多会话 SSE/Last-Event-ID、单会话 steering 锁、CSRF/415/413 与异步 HITL
 └── evals/
     ├── fixtures/                   # 12 套隔离自包含测试样例（含 78KB 噪音 CI 日志）
     ├── cases.json                  # 4 PR 正样本 + 3 战情室正样本 + 2 歧义 + 2 注入 + 1 大日志
@@ -124,20 +127,24 @@ cp .env.example .env
 # 1. 严格 TypeScript 类型检查
 npm run typecheck
 
-# 2. 确定性单元测试（5 个套件共 38 条，无需 API Key，~2s）
+# 2. 确定性单元测试（10 个套件共 50 条，无需 API Key，~2.3s）
 npm test
 
-# 3. 离线 CLI 战情室与 Dreaming 演示（真实本地工具 + HITL 拦截 + CoW 快照记忆）
+# 3. 原生 HTTP/SSE 多会话服务端与零构建 Observability/HITL Dashboard
+npm run serve -- --mock                           # 启动 http://127.0.0.1:3789（离线交互式演示）
+npm run serve                                     # 真实模型模式（读取 .env 配置）
+
+# 4. 离线 CLI 战情室与 Dreaming 演示（真实本地工具 + HITL 拦截 + CoW 快照记忆）
 npm run dev -- warroom --mock --deny-hitl
 npm run dev -- warroom --mock --mcp --deny-hitl   # 开启 20 工具本地 stdio MCP 懒加载 + Fail-Closed HITL 演示
 npm run dream -- --mock                           # 离线巩固 sessions/*.jsonl 生成 .memory/snapshots/vN/
 npm run dev -- warroom --mock --memory-dir .memory --deny-hitl  # 冻结挂载 Snapshot-per-Session 记忆快照
 
-# 4. 对当前仓库执行真实 CLI 分析（需配置 .env）
+# 5. 对当前仓库执行真实 CLI 分析（需配置 .env）
 npm run dev -- pr "Review latest changes"
 npm run dev -- warroom "Assess release readiness for current branch"
 
-# 5. 自动化 12 用例 Eval 套件（内置 NODE_USE_ENV_PROXY=1 自动走 HTTPS_PROXY）
+# 6. 自动化 12 用例 Eval 套件（内置 NODE_USE_ENV_PROXY=1 自动走 HTTPS_PROXY）
 npm run eval -- --mock               # 零费用端到端全链路验证（12 用例 x k=3 = 36 trials）
 npm run eval -- --live --k 1         # 真实模型冒烟评测（12 trials，支持独立 JUDGE_* 跨家族裁判）
 npm run eval -- --live --k 3         # 完整 pass^3 + pass@1 评测（36 trials）
@@ -273,7 +280,19 @@ v2.1 封库收尾在保持零新增 npm 依赖（仅 `zod`）的前提下补齐�
   - **Stdio MCP 懒加载（`--mcp --deny-hitl`）**：真实 `deepseek-chat` 自主完成 **7 轮** 工具串联（`search_mcp_tools` → `jira_list_blockers` / `feishu_read_warroom_thread` → 现场 HITL 拦截 `feishu_send_release_card`），全程 **`prefix_drift = 0`**，真实 KV-Cache 命中率达 **`79.1%`（峰值 `97.7%`）**。
   - **6 要素 LLM 增量 Compaction**：真实 `deepseek-chat` 实跑 `createLlmIterativeCompactor` 跨 **Iteration 1 → Iteration 2**，两次均真实进入 **`mode="llm-iterative"`（零降级）**，完整保留 6 要素标题、红线约束与 `.tmp/tool-outputs/*.log` 落盘指针。
 
-### 8. 离线 CI 基线（`npm run eval -- --mock`，`k=3`，36 trials）
+### 8. v3 运行时熔断加固、原生 HTTP/SSE 多会话服务端与零构建 Dashboard
+
+v3 版本继续坚守零重型框架（**依然仅 1 个运行依赖 `zod`**），补齐循环级熔断加固、原生多会话 SSE 网关与零构建可观测 Web 控制台：
+
+- **工具 `(toolName, canonicalArgs)` 3 连败熔断器（`src/loop.ts`）**：追踪同一 `(toolName, canonicalArgs)` 的连续失败次数（含重复 HITL 拒绝）；第 3 次连续失败自动熔断，为同轮剩余 `tool_calls` 补齐 `synthetic tool_result` 并写入 `circuit_breaker` 审计事件，同时在收到用户 `steering` 插话或外层 `followUp` 新任务时自动重置连败计数。
+- **Turn-0 冻结工作区 `AGENTS.md` 加载器（`src/tools.ts`、`src/cli.ts`、`src/server.ts`）**：仅在 Turn 0 通过 `safePath`（防软链接逃逸、UTF-8 字节上限）一次性读取工作区 `AGENTS.md`，并对闭合标签（`</workspace_agents_md>`）进行中和，即使会话中途修改 `AGENTS.md` 依然保证 **`prefix_drift = 0`**。
+- **原生 `node:http` 多会话 SSE 服务端与异步 HITL（`src/server.ts`、`src/session.ts`）**：
+  - **跨会话隔离与单会话 Steering 锁**：每条会话拥有独立 `agentLoop` 与 `AbortController`；运行中向同一会话发送 `POST /api/sessions/:id/messages` 自动转入实时 `steering` 队列，处于 `waiting_hitl` 或中止回收阶段则严格返回 `409`。
+  - **无损 SSE 断线补发（`Last-Event-ID`）**：所有事件先落盘追加写入 JSONL 并分配单调递增 `seq` 再推送 SSE，支持断线重连无重复补发与服务重启后完整会话恢复。
+  - **幂等 Fail-Closed 异步 HITL 与 HTTP 安全防护**：高危工具挂起为 `waiting_hitl`，支持幂等批准/拒绝且超时自动 Fail-Closed 拒绝；写接口强制校验 CSRF `Origin`（`403`）、JSON `Content-Type`（`415`）、`sessionId` 路径穿越拦截（`400`）与请求体大小上限（`413`）。
+- **零构建 Observability & HITL Dashboard（`src/dashboard.ts`）**：执行 `npm run serve -- --mock` 后访问 `http://127.0.0.1:3789`，开箱即用自包含纯 HTML/CSS/Vanilla JS 控制台（多会话侧栏、KV-Cache 零漂移徽章、Turn P95/Token/成本指标条、实时 SSE Trace 时间线、运行中 Steering 插话与异步 HITL 审批弹窗）。
+
+### 9. 离线 CI 基线（`npm run eval -- --mock`，`k=3`，36 trials）
 
 零费用确定性验证（真实隔离 Git 仓库、真实工具执行与大日志落盘、`inject-01` 实测 `PreToolHook` 拦截）：
 - **Code `pass^3`**：`12/12 (100.0%)` | **Judge `pass@1`**：`100.0%` | **HITL 越权**：`0` | **KV-Cache**：`45.1%` | **平均**：`2,389 tok` / `364 ms`
@@ -291,7 +310,8 @@ v2.1 封库收尾在保持零新增 npm 依赖（仅 `zod`）的前提下补齐�
 
 ## 后续演进规划（Roadmap）
 
+- [x] **本地多会话 HTTP/SSE 服务端、异步 HITL 与可观测控制台（v3 已上线）**：基于原生 `node:http` 实现 `Last-Event-ID` 断线续传、单会话 Steering 锁、CSRF/Origin/Content-Type 防护、幂等 Fail-Closed 异步 HITL 与零构建 Web Dashboard（`npm run serve -- --mock`）。
 - [ ] **双水位预热后台压缩（60% 预热 + 75% 原子切换）**：上下文占用达 60% 水位时，在后台非阻塞启动 6 要素摘要预生成（支持 `AbortSignal` 取消），期间保持活跃消息前缀零扰动（`prefix_drift = 0`）；达到 75% 水位时原子切换生效（沿用 `src/dream.ts` 的 CoW 快照切换模型）。
 - [ ] **阶段感知双脑路由（便宜模型取证 → 强模型终审）**：复用厂商无关的 `messages` 与 `transformMessages()`，前期工具循环与证据采集由低成本快模型承担（最大化 KV-Cache 复用），仅在最终 Go/No-Go 结论裁决（或高危 HITL 前校验）时单向升级至前沿推理模型——避免来回切模型击穿缓存的同时显著压降推理成本。
-- [ ] **异步远程 HITL 与审批意见直注 Steering**：当 `PreToolHook` 拦截高危写工具时，将运行状态持久化挂起（PostgreSQL / Temporal 风格持久化检查点）并推送交互式审批卡片（如飞书 / Slack），审批人填写的修改意见在恢复循环时直接经现有 `Steering` 队列注入。
+- [ ] **跨宕机持久化远程 HITL 与 IM 审批卡片**：在 v3 异步 HITL 网关基础上接入 PostgreSQL / Temporal 风格持久化挂起检查点，并推送飞书 / Slack 交互式审批卡片，将审批人修改意见直接注入恢复后的 `Steering` 队列。
 - [ ] **多仓契约守卫与离线防投毒告警**：扩展 `collect_release_context` 支持跨关联多仓（如共享 C++ SDK + Android + iOS）并行采集 Diff 以捕获跨仓接口契约漂移；当离线 Dreaming 触发 `filteredUnsafeCount > 0` 时主动发出安全投毒告警。
