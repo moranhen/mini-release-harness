@@ -217,8 +217,9 @@ export class SessionStore {
     }
     this.filePath = path.join(baseDir, `${this.id}.jsonl`);
     const existing = this.readAll();
-    this.nextIndex = existing.length;
+    const maxIndex = existing.reduce((acc, ev) => Math.max(acc, ev.index), -1);
     const maxSeq = existing.reduce((acc, ev) => Math.max(acc, ev.seq), 0);
+    this.nextIndex = Math.max(existing.length, maxIndex + 1);
     this.nextSeq = Math.max(existing.length, maxSeq) + 1;
   }
 
@@ -284,10 +285,12 @@ export class SessionStore {
     const lines = readFileSync(this.filePath, "utf8").split("\n").filter((l) => l.trim());
     const events: SessionEvent[] = [];
     for (let i = 0; i < lines.length; i++) {
-      let parsed: Record<string, unknown>;
-      try { parsed = JSON.parse(lines[i]!) as Record<string, unknown>; } catch { continue; }
-      const index = typeof parsed.index === "number" ? parsed.index : i;
-      const seq = typeof parsed.seq === "number" ? parsed.seq : index + 1;
+      let raw: unknown;
+      try { raw = JSON.parse(lines[i]!); } catch { continue; }
+      if (raw === null || typeof raw !== "object" || Array.isArray(raw)) continue;
+      const parsed = raw as Record<string, unknown>;
+      const index = typeof parsed.index === "number" && Number.isFinite(parsed.index) ? parsed.index : i;
+      const seq = typeof parsed.seq === "number" && Number.isFinite(parsed.seq) ? parsed.seq : index + 1;
       events.push({ ...parsed, index, seq } as SessionEvent);
     }
     return events;

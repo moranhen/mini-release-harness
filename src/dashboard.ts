@@ -252,6 +252,7 @@ export function renderDashboardHtml(opts: DashboardRenderOptions = {}): string {
     seenSeqs: new Set(),
     pendingHitl: [],
     hitlTimer: null,
+    refreshTimer: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -469,6 +470,15 @@ export function renderDashboardHtml(opts: DashboardRenderOptions = {}): string {
     }
   }
 
+  function scheduleRefresh() {
+    if (state.refreshTimer) clearTimeout(state.refreshTimer);
+    state.refreshTimer = setTimeout(() => {
+      state.refreshTimer = null;
+      refreshActiveDetail();
+      refreshSessions();
+    }, 100);
+  }
+
   function connectSse(sessionId, fromSeq) {
     closeSse();
     const url = "/api/sessions/" + encodeURIComponent(sessionId) + "/events?lastEventId=" + encodeURIComponent(String(fromSeq || 0));
@@ -479,10 +489,12 @@ export function renderDashboardHtml(opts: DashboardRenderOptions = {}): string {
     $("btnReconnect").disabled = false;
 
     es.onopen = () => {
+      if (state.activeId !== sessionId || state.sse !== es) return;
       $("sseDot").className = "sse-dot connected";
       $("sseStatus").textContent = "SSE Connected · " + sessionId;
     };
     es.onerror = () => {
+      if (state.activeId !== sessionId || state.sse !== es) return;
       $("sseDot").className = "sse-dot reconnecting";
       $("sseStatus").textContent = "SSE Reconnecting (Last-Event-ID #" + state.lastSeq + ")...";
     };
@@ -494,6 +506,7 @@ export function renderDashboardHtml(opts: DashboardRenderOptions = {}): string {
     ];
     for (const t of eventTypes) {
       es.addEventListener(t, (msg) => {
+        if (state.activeId !== sessionId || state.sse !== es) return;
         try {
           const ev = JSON.parse(msg.data);
           appendEventCard(ev);
@@ -515,8 +528,7 @@ export function renderDashboardHtml(opts: DashboardRenderOptions = {}): string {
             renderHitlBanner();
           }
           if (["usage", "turn_metrics", "prefix_drift", "compaction", "circuit_breaker", "hitl_required", "hitl_resolved", "run_completed", "run_error"].includes(ev.type)) {
-            refreshActiveDetail();
-            refreshSessions();
+            scheduleRefresh();
           }
         } catch {}
       });
@@ -532,9 +544,11 @@ export function renderDashboardHtml(opts: DashboardRenderOptions = {}): string {
   }
 
   async function refreshActiveDetail() {
-    if (!state.activeId) return;
+    const targetId = state.activeId;
+    if (!targetId) return;
     try {
-      const detail = await api("/api/sessions/" + encodeURIComponent(state.activeId));
+      const detail = await api("/api/sessions/" + encodeURIComponent(targetId));
+      if (state.activeId !== targetId) return;
       state.activeDetail = detail;
       state.pendingHitl = detail.pendingHitl || [];
       renderMetrics(detail);
@@ -543,14 +557,21 @@ export function renderDashboardHtml(opts: DashboardRenderOptions = {}): string {
   }
 
   async function selectSession(sessionId) {
+    closeSse();
+    if (state.refreshTimer) {
+      clearTimeout(state.refreshTimer);
+      state.refreshTimer = null;
+    }
     state.activeId = sessionId;
     state.lastSeq = 0;
     state.seenSeqs.clear();
     state.pendingHitl = [];
     $("timeline").innerHTML = "";
     $("sseLastId").textContent = "Last-Event-ID: #0";
+    renderHitlBanner();
     renderSessions();
     await refreshActiveDetail();
+    if (state.activeId !== sessionId) return;
     connectSse(sessionId, 0);
   }
 

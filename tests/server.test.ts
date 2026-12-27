@@ -131,7 +131,7 @@ function rawHttpRequest(
   method: string,
   rawPath: string,
   opts: { headers?: Record<string, string>; body?: string; chunked?: boolean } = {},
-): Promise<{ status: number; body: string }> {
+): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> {
   const u = new URL(baseUrl);
   return new Promise((resolve, reject) => {
     const headers: Record<string, string> = { ...(opts.headers ?? {}) };
@@ -145,7 +145,7 @@ function rawHttpRequest(
       (res) => {
         const chunks: Buffer[] = [];
         res.on("data", (c: Buffer) => chunks.push(c));
-        res.on("end", () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }));
+        res.on("end", () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks).toString("utf8") }));
       },
     );
     req.on("error", reject);
@@ -875,21 +875,363 @@ describe("server.ts — Native HTTP/SSE Multi-Session Server, Async HITL & Obser
       });
       assert.equal(r6.status, 400);
 
-      // Oversized request body with Content-Length header -> 413
+      // Oversized request body with Content-Length header -> 413 + Connection: close
       const bigBody = JSON.stringify({ title: "x".repeat(2048) });
       const r7 = await rawHttpRequest(url, "POST", "/api/sessions", {
         headers: { "Content-Type": "application/json" },
         body: bigBody,
       });
       assert.equal(r7.status, 413);
+      assert.equal(r7.headers.connection, "close");
 
-      // Oversized request body with Transfer-Encoding: chunked (no Content-Length) -> 413
+      // Oversized request body with Transfer-Encoding: chunked (no Content-Length) -> 413 + Connection: close
       const r8 = await rawHttpRequest(url, "POST", "/api/sessions", {
         headers: { "Content-Type": "application/json" },
         body: bigBody,
         chunked: true,
       });
       assert.equal(r8.status, 413);
+      assert.equal(r8.headers.connection, "close");
+
+      // Invalid approvalId rejected with 400
+      const r9 = await rawHttpRequest(url, "POST", "/api/sessions/valid-sess/hitl/bad.id!", {
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ approved: true }),
+      });
+      assert.equal(r9.status, 400);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("blocks cross-origin CSRF POSTs with 403 and non-JSON Content-Type with 415 on mutating routes", async () => {
+    const workspace = path.join(tmpRoot, "ws-csrf");
+    const sessionsDir = path.join(tmpRoot, "sessions-csrf");
+    mkdirSync(workspace, { recursive: true });
+
+    const server = createHarnessServer({
+      port: 0,
+      workspaceRoot: workspace,
+      sessionsDir,
+      provider: () =>
+        new MockReplayProvider([
+          {
+            message: { role: "assistant", content: "ok" },
+            usage: makeUsage({ promptTokens: 100, completionTokens: 10, cachedTokens: 0 }),
+          },
+        ]),
+    });
+
+    try {
+      const { url } = await server.listen(0);
+      const u = new URL(url);
+
+      // Cross-origin Origin header rejected with 403 on POST /api/sessions
+      const badCreate = await fetch(`${url}/api/sessions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: "https://evil.example" },
+        body: JSON.stringify({ sessionId: "csrf-blocked" }),
+      });
+      assert.equal(badCreate.status, 403);
+
+      // Null Origin also rejected with 403
+      const nullOrigin = await fetch(`${url}/api/sessions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: "null" },
+        body: JSON.stringify({ sessionId: "csrf-null" }),
+      });
+      assert.equal(nullOrigin.status, 403);
+
+      // Non-JSON Content-Type rejected with 415 on POST /api/sessions
+      const textCreate = await fetch(`${url}/api/sessions`, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain" },
+        body: JSON.stringify({ sessionId: "csrf-text" }),
+      });
+      assert.equal(textCreate.status, 415);
+
+      // Same-origin Origin + application/json succeeds (case-insensitive origin match)
+      const okCreate = await fetch(`${url}/api/sessions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json; charset=utf-8", Origin: `HTTP://${u.host.toUpperCase()}` },
+        body: JSON.stringify({ sessionId: "csrf-ok" }),
+      });
+      assert.equal(okCreate.status, 201);
+
+      // Cross-origin POST to /messages, /hitl/:id, /abort all rejected with 403
+      const badMsg = await fetch(`${url}/api/sessions/csrf-ok/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: "https://evil.example" },
+        body: JSON.stringify({ content: "evil" }),
+      });
+      assert.equal(badMsg.status, 403);
+
+      const badHitl = await fetch(`${url}/api/sessions/csrf-ok/hitl/hitl_1234`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: "https://evil.example" },
+        body: JSON.stringify({ approved: true }),
+      });
+      assert.equal(badHitl.status, 403);
+
+      const badAbort = await fetch(`${url}/api/sessions/csrf-ok/abort`, {
+        method: "POST",
+        headers: { Origin: "https://evil.example" },
+      });
+      assert.equal(badAbort.status, 403);
+
+      // text/plain and missing Content-Type rejected with 415 on /messages and /hitl/:id
+      const plainMsg = await fetch(`${url}/api/sessions/csrf-ok/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain" },
+        body: JSON.stringify({ content: "simple-post-csrf" }),
+      });
+      assert.equal(plainMsg.status, 415);
+
+      const noCtMsg = await rawHttpRequest(url, "POST", "/api/sessions/csrf-ok/messages", {
+        body: JSON.stringify({ content: "missing-ct" }),
+      });
+      assert.equal(noCtMsg.status, 415);
+
+      const plainHitl = await fetch(`${url}/api/sessions/csrf-ok/hitl/hitl_1234`, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain" },
+        body: JSON.stringify({ approved: true }),
+      });
+      assert.equal(plainHitl.status, 415);
+
+      // Empty-body POST /abort without Content-Type still allowed for same-origin/non-browser clients
+      const okAbort = await fetch(`${url}/api/sessions/csrf-ok/abort`, { method: "POST" });
+      assert.equal(okAbort.status, 200);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("clears stranded steeringQueue on error/abort, rejects POST /messages with 409 during abort unwind, and handles sync throw + premature disconnect", async () => {
+    const workspace = path.join(tmpRoot, "ws-stranded");
+    const sessionsDir = path.join(tmpRoot, "sessions-stranded");
+    mkdirSync(workspace, { recursive: true });
+
+    // --- Subcase 1: Steering queued before an errored run must NOT leak into next run ---
+    let run1Started!: () => void;
+    const run1StartedPromise = new Promise<void>((r) => { run1Started = r; });
+    let failRun1!: () => void;
+    const run1FailGate = new Promise<void>((r) => { failRun1 = r; });
+    const receivedPrompts: string[] = [];
+
+    // --- Subcase 2: Abort unwind rejects POST /messages with 409 ---
+    let unwindToolStarted!: () => void;
+    const unwindToolStartedPromise = new Promise<void>((r) => { unwindToolStarted = r; });
+    let releaseUnwindTool!: () => void;
+    const unwindToolGate = new Promise<void>((r) => { releaseUnwindTool = r; });
+
+    const tools: ToolDef[] = [
+      {
+        name: "unwind_tool",
+        description: "Stays alive briefly after abort signal to test abort unwind guard",
+        parameters: z.object({}),
+        execute: async () => {
+          unwindToolStarted();
+          await unwindToolGate;
+          return "unwound";
+        },
+      },
+    ];
+
+    let syncThrowOnce = true;
+
+    const server = createHarnessServer({
+      port: 0,
+      workspaceRoot: workspace,
+      sessionsDir,
+      tools,
+      provider: ({ sessionId, prompt, runCount }) => {
+        if (sessionId === "sess-sync-throw" && syncThrowOnce) {
+          syncThrowOnce = false;
+          throw new Error("Sync provider factory failure");
+        }
+        if (sessionId === "sess-err-steer") {
+          receivedPrompts.push(prompt);
+          if (runCount === 1) {
+            return new MockReplayProvider([
+              async () => {
+                run1Started();
+                await run1FailGate;
+                throw new Error("Upstream LLM 500");
+              },
+            ]);
+          }
+          return new MockReplayProvider([
+            (req) => ({
+              message: { role: "assistant", content: `Run2 saw ${req.messages.length} msgs` },
+              usage: makeUsage({ promptTokens: 200, completionTokens: 15, cachedTokens: 0 }),
+            }),
+          ]);
+        }
+        if (sessionId === "sess-abort-unwind") {
+          if (runCount === 1) {
+            return new MockReplayProvider([
+              {
+                message: {
+                  role: "assistant",
+                  content: null,
+                  tool_calls: [{ id: "uw_1", name: "unwind_tool", arguments: "{}" }],
+                },
+                usage: makeUsage({ promptTokens: 200, completionTokens: 15, cachedTokens: 0 }),
+              },
+            ]);
+          }
+          return new MockReplayProvider([
+            {
+              message: { role: "assistant", content: `After unwind: ${prompt}` },
+              usage: makeUsage({ promptTokens: 220, completionTokens: 15, cachedTokens: 0 }),
+            },
+          ]);
+        }
+        return new MockReplayProvider([
+          {
+            message: { role: "assistant", content: `Recovered: ${prompt}` },
+            usage: makeUsage({ promptTokens: 150, completionTokens: 10, cachedTokens: 0 }),
+          },
+        ]);
+      },
+    });
+
+    try {
+      const { url } = await server.listen(0);
+
+      // 1) Queue steering while run 1 is running, then fail run 1
+      await fetch(`${url}/api/sessions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: "sess-err-steer" }),
+      });
+      await fetch(`${url}/api/sessions/sess-err-steer/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "Run1 prompt" }),
+      });
+      await run1StartedPromise;
+
+      const steerRes = await fetch(`${url}/api/sessions/sess-err-steer/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "STALE STEERING THAT MUST NOT LEAK" }),
+      });
+      assert.equal(steerRes.status, 202);
+      assert.deepEqual(await steerRes.json(), { sessionId: "sess-err-steer", status: "running", queued: "steering" });
+
+      failRun1();
+      await waitFor(async () => {
+        const d = (await (await fetch(`${url}/api/sessions/sess-err-steer`)).json()) as SessionDetailResponse;
+        return d.status === "error" ? d : false;
+      });
+
+      // Start run 2 with a fresh prompt and ensure stale steering never ran
+      const run2Res = await fetch(`${url}/api/sessions/sess-err-steer/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "Run2 clean prompt" }),
+      });
+      assert.equal(run2Res.status, 202);
+      const dErr = await waitFor(async () => {
+        const d = (await (await fetch(`${url}/api/sessions/sess-err-steer`)).json()) as SessionDetailResponse;
+        return d.status === "idle" && d.metrics.turnCount === 1 ? d : false;
+      });
+      assert.deepEqual(receivedPrompts, ["Run1 prompt", "Run2 clean prompt"]);
+      assert.equal(
+        dErr.messages.some((m) => (m.content ?? "").includes("STALE STEERING")),
+        false,
+        "Stranded steering from errored run must never leak into next run",
+      );
+
+      // 2) Abort unwind returns 409 on POST /messages
+      await fetch(`${url}/api/sessions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: "sess-abort-unwind" }),
+      });
+      await fetch(`${url}/api/sessions/sess-abort-unwind/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "Start unwind tool" }),
+      });
+      await unwindToolStartedPromise;
+
+      const ab = await fetch(`${url}/api/sessions/sess-abort-unwind/abort`, { method: "POST" });
+      assert.equal(ab.status, 200);
+
+      // While unwind_tool has not finished yet, signal.aborted is true -> POST /messages must return 409
+      const duringUnwind = await fetch(`${url}/api/sessions/sess-abort-unwind/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "Should be 409 during abort unwind" }),
+      });
+      assert.equal(duringUnwind.status, 409);
+
+      releaseUnwindTool();
+      await waitFor(async () => {
+        const d = (await (await fetch(`${url}/api/sessions/sess-abort-unwind`)).json()) as SessionDetailResponse;
+        return d.status === "idle" ? d : false;
+      });
+
+      // Next run after abort unwind succeeds cleanly
+      const postUnwind = await fetch(`${url}/api/sessions/sess-abort-unwind/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "Fresh after abort" }),
+      });
+      assert.equal(postUnwind.status, 202);
+      const dUnwind = await waitFor(async () => {
+        const d = (await (await fetch(`${url}/api/sessions/sess-abort-unwind`)).json()) as SessionDetailResponse;
+        return d.status === "idle" && d.messages.some((m) => (m.content ?? "").includes("After unwind: Fresh after abort")) ? d : false;
+      });
+      assert.equal(dUnwind.messages.some((m) => (m.content ?? "").includes("Should be 409")), false);
+
+      // 3) Synchronous throw inside provider factory cleanly clears activeRun and allows recovery
+      await fetch(`${url}/api/sessions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: "sess-sync-throw" }),
+      });
+      await fetch(`${url}/api/sessions/sess-sync-throw/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "Trigger sync throw" }),
+      });
+      await waitFor(async () => {
+        const d = (await (await fetch(`${url}/api/sessions/sess-sync-throw`)).json()) as SessionDetailResponse;
+        return d.status === "error" ? d : false;
+      });
+      const retryAfterSync = await fetch(`${url}/api/sessions/sess-sync-throw/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "Retry after sync throw" }),
+      });
+      assert.equal(retryAfterSync.status, 202);
+      assert.deepEqual(await retryAfterSync.json(), { sessionId: "sess-sync-throw", status: "running", queued: false });
+      await waitFor(async () => {
+        const d = (await (await fetch(`${url}/api/sessions/sess-sync-throw`)).json()) as SessionDetailResponse;
+        return d.status === "idle" && d.messages.some((m) => (m.content ?? "").includes("Recovered: Retry after sync throw")) ? d : false;
+      });
+
+      // 4) Premature client disconnect mid-body settles readJsonBody cleanly without hanging server
+      const u = new URL(url);
+      await new Promise<void>((resolve) => {
+        const req = http.request({
+          hostname: u.hostname,
+          port: u.port,
+          path: "/api/sessions",
+          method: "POST",
+          headers: { "Content-Type": "application/json", "Content-Length": "100" },
+        });
+        req.on("error", () => resolve());
+        req.write('{"title":"partial');
+        setTimeout(() => { req.destroy(); resolve(); }, 30);
+      });
+      await delay(30);
+      const healthAfterDrop = await fetch(`${url}/api/health`);
+      assert.equal(healthAfterDrop.status, 200);
     } finally {
       await server.close();
     }

@@ -33,6 +33,7 @@ export const DEFAULT_SERVER_PORT = 3789;
 export const DEFAULT_MAX_BODY_BYTES = 256 * 1024;
 export const DEFAULT_HITL_TIMEOUT_MS = 5 * 60 * 1000;
 export const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000;
+const APPROVAL_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 
 export interface ProviderFactoryContext {
   sessionId: string;
@@ -153,55 +154,111 @@ function formatSseEvent(event: SessionEvent): string {
   return `id: ${event.seq}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
 }
 
-function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
-  if (res.writableEnded) return;
+function sendJson(res: ServerResponse, statusCode: number, body: unknown, extraHeaders?: Record<string, string>): void {
+  if (res.writableEnded || res.destroyed) return;
   const payload = JSON.stringify(body);
   res.writeHead(statusCode, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
     "Content-Length": Buffer.byteLength(payload),
+    ...(extraHeaders ?? {}),
   });
   res.end(payload);
 }
 
-// 有界 JSON 请求体读取：同时校验 Content-Length 与流式累计字节数，超限立即抛出 413 防止 OOM
+// 防跨站简单 POST CSRF：校验 Origin 与 Host 严格一致（不区分大小写），并对 JSON 变更路由强制要求 application/json
+function assertMutatingRequestSafe(req: IncomingMessage, opts: { requireJsonContentType: boolean }): void {
+  const rawOrigin = req.headers.origin;
+  const origin = (Array.isArray(rawOrigin) ? rawOrigin[0] : rawOrigin)?.trim();
+  if (origin !== undefined && origin !== "") {
+    const rawHost = req.headers.host;
+    const host = (Array.isArray(rawHost) ? rawHost[0] : rawHost)?.trim();
+    if (!host || origin.toLowerCase() !== `http://${host.toLowerCase()}`) {
+      throw new HttpError(403, `Cross-origin request forbidden: origin "${origin}" does not match host`);
+    }
+  }
+
+  const rawCt = req.headers["content-type"];
+  const ct = (Array.isArray(rawCt) ? rawCt[0] : rawCt)?.trim() ?? "";
+  const mediaType = ct.split(";")[0]?.trim().toLowerCase() ?? "";
+  if (opts.requireJsonContentType) {
+    if (mediaType !== "application/json") {
+      throw new HttpError(415, "Unsupported Media Type: Content-Type must be application/json");
+    }
+  } else if (mediaType && mediaType !== "application/json") {
+    throw new HttpError(415, "Unsupported Media Type: Content-Type must be application/json when provided");
+  }
+}
+
+// 有界 JSON 请求体读取：同时校验 Content-Length 与流式累计字节数，超限立即抛出 413 并清理缓冲/监听器，且在客户端中途断连时保证 Promise 及时收口
 async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unknown> {
   const clHeader = req.headers["content-length"];
   if (clHeader !== undefined) {
     const parsedLen = Number.parseInt(Array.isArray(clHeader) ? clHeader[0] ?? "" : clHeader, 10);
     if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      req.pause();
       throw new HttpError(413, `Request body exceeds limit of ${maxBytes} bytes`);
     }
+  }
+  if (req.destroyed || req.aborted) {
+    throw new HttpError(400, "Client disconnected before request body completed");
   }
   return await new Promise<unknown>((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
     let settled = false;
+
+    const cleanup = () => {
+      req.off("data", onData);
+      req.off("end", onEnd);
+      req.off("error", onError);
+      req.off("aborted", onAborted);
+      req.off("close", onClose);
+      chunks.length = 0;
+    };
+
     const fail = (err: Error) => {
       if (settled) return;
       settled = true;
+      cleanup();
       reject(err);
     };
-    req.on("data", (chunk: Buffer | string) => {
+
+    const onData = (chunk: Buffer | string) => {
       if (settled) return;
       const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
       total += buf.length;
       if (total > maxBytes) {
-        fail(new HttpError(413, `Request body exceeds limit of ${maxBytes} bytes`));
         req.pause();
+        fail(new HttpError(413, `Request body exceeds limit of ${maxBytes} bytes`));
         return;
       }
       chunks.push(buf);
-    });
-    req.on("end", () => {
+    };
+
+    const onEnd = () => {
       if (settled) return;
       settled = true;
       const raw = Buffer.concat(chunks).toString("utf8").trim();
+      cleanup();
       if (!raw) { resolve({}); return; }
       try { resolve(JSON.parse(raw)); }
       catch { reject(new HttpError(400, "Invalid JSON request body")); }
-    });
-    req.on("error", (err) => fail(err));
+    };
+
+    const onError = (err: Error) => fail(err);
+    const onAborted = () => fail(new HttpError(400, "Client aborted request body"));
+    const onClose = () => {
+      if (!settled && !req.complete) {
+        fail(new HttpError(400, "Client disconnected before request body completed"));
+      }
+    };
+
+    req.on("data", onData);
+    req.on("end", onEnd);
+    req.on("error", onError);
+    req.on("aborted", onAborted);
+    req.on("close", onClose);
   });
 }
 
@@ -325,6 +382,11 @@ export class HarnessServer {
     this.server = createServer((req, res) => {
       void this.handleRequest(req, res).catch((err) => {
         if (err instanceof HttpError) {
+          if (err.statusCode === 413) {
+            res.once("finish", () => { if (!req.destroyed) req.destroy(); });
+            sendJson(res, 413, { error: err.message, ...(err.extra ?? {}) }, { Connection: "close" });
+            return;
+          }
           sendJson(res, err.statusCode, { error: err.message, ...(err.extra ?? {}) });
         } else {
           sendJson(res, 500, { error: (err as Error).message || "Internal server error" });
@@ -463,9 +525,11 @@ export class HarnessServer {
     };
   }
 
-  // 解析并校验 URL 路径：先对原始未归一化路径做穿越检查，再按段匹配并强制校验 sessionId 合法性
+  // 解析并校验 URL 路径：用 indexOf("?") 分离查询串避免破坏参数内的 "?"，先对原始未归一化路径做穿越检查，再严格校验 sessionId/approvalId
   private parseSessionRoute(rawUrl: string): { kind: "root" | "health" | "sessions" | "detail" | "messages" | "events" | "abort" | "hitl"; sessionId?: string; approvalId?: string; query: URLSearchParams } | null {
-    const [rawPath = "/", rawQuery = ""] = rawUrl.split("?");
+    const qIdx = rawUrl.indexOf("?");
+    const rawPath = qIdx === -1 ? rawUrl : rawUrl.slice(0, qIdx);
+    const rawQuery = qIdx === -1 ? "" : rawUrl.slice(qIdx + 1);
     const query = new URLSearchParams(rawQuery);
     if (rawPath === "/" || rawPath === "/index.html") return { kind: "root", query };
     if (rawPath === "/api/health") return { kind: "health", query };
@@ -494,7 +558,9 @@ export class HarnessServer {
       let approvalId: string;
       try { approvalId = decodeURIComponent(segments[2]!); }
       catch { throw new HttpError(400, "Invalid approvalId encoding"); }
-      if (!approvalId || approvalId.length > 128) throw new HttpError(400, "Invalid approvalId");
+      if (!APPROVAL_ID_REGEX.test(approvalId)) {
+        throw new HttpError(400, `Invalid approvalId "${approvalId}": must match ${APPROVAL_ID_REGEX.source}`);
+      }
       return { kind: "hitl", sessionId, approvalId, query };
     }
     return null;
@@ -527,6 +593,7 @@ export class HarnessServer {
           return;
         }
         if (method === "POST") {
+          assertMutatingRequestSafe(req, { requireJsonContentType: true });
           const body = await readJsonBody(req, this.maxBodyBytes);
           const parsed = CreateSessionSchema.safeParse(body);
           if (!parsed.success) throw new HttpError(400, `Invalid request body: ${parsed.error.message}`);
@@ -575,11 +642,22 @@ export class HarnessServer {
 
       case "messages": {
         if (method !== "POST") { sendJson(res, 405, { error: "Method not allowed" }); return; }
+        assertMutatingRequestSafe(req, { requireJsonContentType: true });
         const rt = this.loadOrInitRuntime(route.sessionId!);
         const body = await readJsonBody(req, this.maxBodyBytes);
         const parsed = PostMessageSchema.safeParse(body);
         if (!parsed.success) throw new HttpError(400, `Invalid message payload: ${parsed.error.message}`);
         const content = parsed.data.content.trim();
+
+        // 若当前 run 正处于 abort 收尾阶段，拒绝入队 steering，防止残留消息污染后续无关运行
+        if (rt.abortController?.signal.aborted) {
+          sendJson(res, 409, {
+            error: "Session is aborting; wait for abort to complete before sending a new message.",
+            sessionId: rt.store.id,
+            status: rt.status,
+          });
+          return;
+        }
 
         // 等待 HITL 审批期间显式返回 409，避免新消息绕过人工审批门禁或制造状态歧义
         if (rt.status === "waiting_hitl") {
@@ -613,6 +691,7 @@ export class HarnessServer {
 
       case "hitl": {
         if (method !== "POST") { sendJson(res, 405, { error: "Method not allowed" }); return; }
+        assertMutatingRequestSafe(req, { requireJsonContentType: true });
         const rt = this.loadOrInitRuntime(route.sessionId!);
         const body = await readJsonBody(req, this.maxBodyBytes);
         const parsed = HitlDecisionSchema.safeParse(body);
@@ -673,6 +752,7 @@ export class HarnessServer {
 
       case "abort": {
         if (method !== "POST") { sendJson(res, 405, { error: "Method not allowed" }); return; }
+        assertMutatingRequestSafe(req, { requireJsonContentType: false });
         const rt = this.loadOrInitRuntime(route.sessionId!);
         if (rt.abortController && (rt.status === "running" || rt.status === "waiting_hitl")) {
           rt.steeringQueue.length = 0;
@@ -687,6 +767,8 @@ export class HarnessServer {
   }
 
   private handleSse(req: IncomingMessage, res: ServerResponse, rt: SessionRuntime, query: URLSearchParams): void {
+    if (req.destroyed || res.destroyed || res.writableEnded) return;
+
     const rawHeader = req.headers["last-event-id"];
     const headerVal = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
     const rawId = headerVal ?? query.get("lastEventId") ?? "0";
@@ -700,39 +782,69 @@ export class HarnessServer {
       "X-Accel-Buffering": "no",
     });
     res.flushHeaders?.();
-    res.write("retry: 2000\n\n");
-
-    let lastSentSeq = lastEventId;
-    // 同步回放磁盘上 seq > lastEventId 的事件并紧接着注册内存订阅，单线程事件循环内零竞态、零重复、零漏推
-    for (const ev of rt.store.getEventsAfter(lastEventId)) {
-      if (res.writableEnded) return;
-      res.write(formatSseEvent(ev));
-      lastSentSeq = Math.max(lastSentSeq, ev.seq);
-    }
-
-    const unsubscribe = rt.store.subscribe((ev) => {
-      if (res.writableEnded || ev.seq <= lastSentSeq) return;
-      lastSentSeq = ev.seq;
-      res.write(formatSseEvent(ev));
-    });
-
-    const heartbeat = setInterval(() => {
-      if (!res.writableEnded) res.write(": heartbeat\n\n");
-    }, this.heartbeatIntervalMs);
 
     let cleaned = false;
+    let unsubscribe: (() => void) | undefined;
+    let heartbeat: ReturnType<typeof setInterval> | undefined;
+
     const cleanup = () => {
       if (cleaned) return;
       cleaned = true;
-      clearInterval(heartbeat);
-      unsubscribe();
+      if (heartbeat) clearInterval(heartbeat);
+      unsubscribe?.();
       this.sseCleanups.delete(cleanup);
-      if (!res.writableEnded) res.end();
+      req.off("close", cleanup);
+      res.off("close", cleanup);
+      res.off("error", cleanup);
+      if (!res.writableEnded && !res.destroyed) res.end();
+    };
+
+    const safeWrite = (chunk: string): boolean => {
+      if (cleaned || req.destroyed || res.destroyed || res.writableEnded) {
+        cleanup();
+        return false;
+      }
+      try {
+        res.write(chunk);
+        return true;
+      } catch {
+        cleanup();
+        return false;
+      }
     };
 
     this.sseCleanups.add(cleanup);
     req.once("close", cleanup);
     res.once("close", cleanup);
+    res.once("error", cleanup);
+
+    if (req.destroyed || res.destroyed || res.writableEnded) {
+      cleanup();
+      return;
+    }
+
+    if (!safeWrite("retry: 2000\n\n")) return;
+
+    let lastSentSeq = lastEventId;
+    // 同步回放磁盘上 seq > lastEventId 的事件并紧接着注册内存订阅，单线程事件循环内零竞态、零重复、零漏推
+    for (const ev of rt.store.getEventsAfter(lastEventId)) {
+      if (!safeWrite(formatSseEvent(ev))) return;
+      lastSentSeq = Math.max(lastSentSeq, ev.seq);
+    }
+
+    unsubscribe = rt.store.subscribe((ev) => {
+      if (ev.seq <= lastSentSeq) return;
+      lastSentSeq = ev.seq;
+      safeWrite(formatSseEvent(ev));
+    });
+
+    heartbeat = setInterval(() => {
+      safeWrite(": heartbeat\n\n");
+    }, this.heartbeatIntervalMs);
+
+    if (req.destroyed || res.destroyed || res.writableEnded) {
+      cleanup();
+    }
   }
 
   private findResolvedHitl(rt: SessionRuntime, approvalId: string): ResolvedHitlEntry | undefined {
@@ -857,7 +969,10 @@ export class HarnessServer {
     rt.abortController = ac;
     rt.runCount++;
 
-    const runPromise = (async () => {
+    let runPromise: Promise<void> | null = null;
+    runPromise = (async () => {
+      // 让出微任务确保 rt.activeRun 在首次 resolveProvider/resolveTools 之前已完成赋值，避免同步抛错导致 activeRun 泄漏
+      await Promise.resolve();
       let currentPrompt: string | undefined = initialPrompt;
       try {
         while (currentPrompt !== undefined) {
@@ -918,11 +1033,13 @@ export class HarnessServer {
         rt.status = "error";
         rt.store.append({ type: "run_error", message });
       } finally {
+        // 无条件清空 steeringQueue，确保报错或中止后绝无残留 steering 劫持下一次无关运行
+        rt.steeringQueue.length = 0;
         for (const entry of [...rt.pendingHitl.values()]) {
           this.finalizePendingHitl(rt, entry, false, "Run ended while HITL approval was pending", false);
         }
-        rt.abortController = null;
-        rt.activeRun = null;
+        if (rt.abortController === ac) rt.abortController = null;
+        if (rt.activeRun === runPromise) rt.activeRun = null;
         if (rt.status === "running" || rt.status === "waiting_hitl") {
           rt.status = "idle";
         }
