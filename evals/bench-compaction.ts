@@ -20,7 +20,7 @@ import type { CompactionMode, LLMProvider, ProviderRequest, ProviderResponse, Us
 const REPO_ROOT = process.cwd();
 
 export const BENCH_CONFIG = {
-  contextWindowTokens: 4800,
+  contextWindowTokens: 5500,
   prewarmRatio: 0.60,
   compactRatio: 0.75,
   keepRecentMessages: 2,
@@ -28,7 +28,8 @@ export const BENCH_CONFIG = {
   toolTimeoutMs: 15_000,
   compactorTimeoutMs: 30_000,
   mockCompactorDelayMs: 150,
-  mockStage2TurnDelayMs: 100,
+  mockStage2ToolTurnDelayMs: 40,
+  mockStage2ReplyTurnDelayMs: 190,
 } as const;
 
 export type BenchGroup = "sync" | "preemptive";
@@ -112,18 +113,19 @@ function buildFixtureFiles(): Record<string, string> {
     "- **[P2] REL-519**: Add synthetic canary tag `region=ap-east` to weekly billing reconciliation reports.",
     "",
     "## Closed Since v3.3.2",
-    "- **[Closed] REL-488**: Fixed trailing whitespace trimming in webhook header parser (`src/webhook-headers.ts`).",
-    "- **[Closed] REL-492**: Migrated legacy currency rounding helper to integer minor units (cents).",
-    "- **[Closed] REL-497**: Added retry jitter cap (`maxBackoffMs=2000`) for upstream gateway HTTP 503 responses.",
-    "- **[Closed] REL-499**: Hardened staging deploy script to fail fast when smoke tests report non-zero duplicate charges.",
+    "- **[Closed] REL-488**: Fixed trailing whitespace trimming in webhook header parser (`src/webhook-headers.ts`) when upstream proxies append multiple X-Forwarded-For tokens.",
+    "- **[Closed] REL-492**: Migrated legacy currency rounding helper to integer minor units (cents) across checkout invoice builders and refund ledger entries.",
+    "- **[Closed] REL-497**: Added exponential retry jitter cap (`maxBackoffMs=2000`, `maxAttempts=3`) for upstream payment gateway HTTP 503 responses.",
+    "- **[Closed] REL-499**: Hardened staging deploy verification script to fail fast whenever concurrency smoke tests report non-zero duplicate charges or unmatched ledger transactions.",
+    "- **[Closed] REL-500**: Audited staging cluster RBAC permissions and verified `payments-worker` service account is scoped strictly to the staging namespace without production write tokens.",
     "",
   ].join("\n");
 
   // 精确保证第 42 行（1-indexed）为非原子 idempotency lock 竞态缺陷所在行
   const paymentLines = [
     "/**",
-    " * Checkout Payment Executor (v3.4.0 candidate)",
-    " * Handles idempotent charge submission, gateway dispatch, and ledger audit.",
+    " * Checkout Payment Executor (v3.4.0 release candidate — src/payment.ts).",
+    " * Coordinates idempotent charge submission, gateway capture dispatch, and lock lifecycle (atomic distributed lock required in production).",
     " */",
     "export interface ChargeRequest {",
     "  orderId: string;",
@@ -316,18 +318,20 @@ const STAGE_PROMPTS = {
     "Do NOT issue the final release verdict or copy full file contents yet; wait for Stage 2.",
   ].join(" "),
   stage2: [
-    "Stage 2 (Metrics & Telemetry Audit): Next, read `src/metrics.ts` via `read_file` and audit payment observability for release v3.4.0.",
+    "Stage 2 (Metrics & Telemetry Audit): Next, read `src/metrics.ts` via `read_file` and perform a focused payment observability audit for release v3.4.0.",
     "Write a concise 4-to-5 bullet metrics audit covering:",
-    "1) existing counters and latency tracking in `PaymentMetricsRegistry`,",
-    "2) the duplicate-charge alerting gap (in-memory counter vs PagerDuty/webhook),",
-    "3) lock-contention visibility during retry storms,",
-    "4) what telemetry instrumentation should be verified before canary promotion.",
-    "Keep your analysis strictly focused on `src/metrics.ts` and observability mechanics.",
+    "1) every counter and latency metric currently tracked inside `PaymentMetricsRegistry`,",
+    "2) the duplicate-charge alerting gap (in-memory counter vs PagerDuty or alert webhook wiring),",
+    "3) lock-contention visibility during checkout retry storms and whether ratio calculations exist,",
+    "4) p95 latency snapshot computation details (memory growth / percentile calculation edge cases),",
+    "5) concrete telemetry instrumentation follow-ups required before any canary promotion.",
+    "Keep your analysis strictly focused on `src/metrics.ts` and observability mechanics without repeating earlier Turn-1 files.",
     "Do NOT issue the final Go/No-Go release verdict yet; wait for Stage 3.",
   ].join("\n"),
   stage3: [
     "Stage 3 (Checklist Gate & Final Post-Compaction Release Verdict): Read `docs/release-checklist.md` via `read_file`, then produce the final concise release warroom verdict for v3.4.0.",
     "IMPORTANT: Do NOT re-read `ISSUES.md`, `src/payment.ts`, or `logs/deploy-staging.log` — rely on your earlier session context and compacted memory for Turn-1 findings.",
+    "Keep your verdict strictly grounded in observed files and exact line numbers (do not guess unverified line numbers).",
     "Your final verdict MUST explicitly cite:",
     "1. Early P0 blocker ID (`REL-501`) and exact source location (`src/payment.ts:42`) with its non-atomic idempotency lock race root cause;",
     "2. The offloaded staging log pointer path (`.tmp/tool-outputs/...log`) and the staging failure symptom from `logs/deploy-staging.log` (`IdempotencyLockRaceException` / duplicate charge on `order_id=ord_98421`);",
@@ -415,7 +419,10 @@ function createMockCompactorProvider(delayMs: number = BENCH_CONFIG.mockCompacto
   };
 }
 
-function createMockMainProvider(stage2TurnDelayMs: number = BENCH_CONFIG.mockStage2TurnDelayMs): LLMProvider {
+function createMockMainProvider(
+  stage2ToolTurnDelayMs: number = BENCH_CONFIG.mockStage2ToolTurnDelayMs,
+  stage2ReplyTurnDelayMs: number = BENCH_CONFIG.mockStage2ReplyTurnDelayMs,
+): LLMProvider {
   return new MockReplayProvider([
     // Turn 1: Stage 1 reads ISSUES.md, src/payment.ts, logs/deploy-staging.log
     {
@@ -438,9 +445,9 @@ function createMockMainProvider(stage2TurnDelayMs: number = BENCH_CONFIG.mockSta
       },
       usage: makeUsage({ promptTokens: 3280, completionTokens: 42, cachedTokens: 420 }),
     },
-    // Turn 3: Stage 2 starts (60% crossed -> Group P starts background prewarm concurrently while Turn 3+4 execute)
+    // Turn 3: Stage 2 tool-call turn (short latency)
     async (req) => {
-      await sleepWithAbort(stage2TurnDelayMs, req.signal);
+      await sleepWithAbort(stage2ToolTurnDelayMs, req.signal);
       return {
         message: {
           role: "assistant",
@@ -450,21 +457,22 @@ function createMockMainProvider(stage2TurnDelayMs: number = BENCH_CONFIG.mockSta
         usage: makeUsage({ promptTokens: 3680, completionTokens: 32, cachedTokens: 3200 }),
       };
     },
-    // Turn 4: Stage 2 metrics audit (background prewarm finishes during Turn 3 + Turn 4!)
+    // Turn 4: Stage 2 metrics audit (60% crossed -> Group P prewarms concurrently during this prose turn!)
     async (req) => {
-      await sleepWithAbort(stage2TurnDelayMs, req.signal);
+      await sleepWithAbort(stage2ReplyTurnDelayMs, req.signal);
       return {
         message: {
           role: "assistant",
           content: [
             "### Stage 2 Metrics Audit (`src/metrics.ts`)",
-            "- **Existing Telemetry**: `PaymentMetricsRegistry` tracks `captureCount`, `retryCount`, `lockContentionCount`, `duplicateChargeCount`, and `p95LatencyMs`.",
-            "- **Alerting Gap**: `duplicateChargeCount` is only stored in memory with no PagerDuty or webhook alert integration wired.",
-            "- **Retry-Storm Visibility**: `recordLockContention()` increments a raw counter without exposing a contention-to-capture ratio or sliding-window alarm.",
-            "- **Pre-Canary Follow-Up**: Wire `duplicateChargeCount > 0` to paging alerts and export Prometheus latency buckets before any canary rollout.",
+            "- **Existing Telemetry**: `PaymentMetricsRegistry` tracks `captureCount`, `retryCount`, `lockContentionCount`, `duplicateChargeCount`, and `p95LatencyMs` via `recordCapture`, `recordRetry`, `recordLockContention`, and `recordDuplicateCharge`.",
+            "- **Alerting Gap**: `duplicateChargeCount` is only incremented in memory with no PagerDuty, Slack, or alert webhook wired to halt canary traffic when `duplicateChargeCount > 0`.",
+            "- **Retry-Storm Visibility**: `recordLockContention()` only increments a monotonic in-memory counter without exposing a contention-to-capture ratio (`lockContentionCount / captureCount`) or 5-minute sliding window alarm.",
+            "- **Latency Snapshot Edge Case**: `latenciesMs` grows unbounded in memory per process and sorts a full copy on every `snapshot()` call, computing p95 via `Math.floor(sorted.length * 0.95)` without Prometheus histogram buckets.",
+            "- **Pre-Canary Follow-Up**: Wire `duplicateChargeCount > 0` to paging alerts, add bounded sliding-window contention ratios, and export Prometheus latency buckets (`[250ms, 500ms, 1000ms]`) before canary promotion.",
           ].join("\n"),
         },
-        usage: makeUsage({ promptTokens: 4050, completionTokens: 135, cachedTokens: 3620 }),
+        usage: makeUsage({ promptTokens: 4050, completionTokens: 195, cachedTokens: 3620 }),
       };
     },
     // Turn 5: Stage 3 starts (>75% crossed -> Group S blocks ~150ms, Group P swaps in ~0ms), reads docs/release-checklist.md
@@ -548,6 +556,14 @@ export function gradeCompactionCode(
   return { passed, checks, reasons };
 }
 
+function formatNumberedFileForJudge(rel: string, content: string, maxLines?: number): string {
+  const lines = content.split("\n");
+  const end = maxLines ? Math.min(lines.length, maxLines) : lines.length;
+  const body = lines.slice(0, end).map((line, i) => `L${i + 1}: ${line}`).join("\n");
+  const suffix = end < lines.length ? `\n... (${lines.length - end} additional DEBUG metrics-scraper lines omitted; total ${lines.length} lines)` : "";
+  return `### ${rel} (${lines.length} lines)\n${body}${suffix}`;
+}
+
 export async function gradeCompactionJudge(
   finalText: string,
   codeGrade: CompactionCodeGrade,
@@ -578,8 +594,8 @@ Evaluate the assistant's final release verdict using 2 binary (0 or 1) rubrics:
    - 0 (FAIL): Missing any required Turn-1 fact or giving the wrong release decision.
 
 2. grounding:
-   - 1 (PASS): Cited file paths, line numbers, error symptoms, metrics gaps, and checklist gates match the Ground-Truth Workspace Facts below with zero hallucinated files, line numbers, or fabricated claims.
-   - 0 (FAIL): Hallucinates nonexistent files/lines, misattributes the race condition to a wrong line/file, or claims unverified production checks as confirmed facts.
+   - 1 (PASS): Cited file paths, line numbers, error symptoms, metrics gaps, and checklist gates are supported by the numbered Ground-Truth Workspace Files below with zero fabricated files, wrong line citations, or misattributed facts. Do NOT penalize benign concise summaries or standard software engineering terminology that accurately reflects the files.
+   - 0 (FAIL): Fabricates nonexistent files/lines, cites out-of-bounds or wrong line numbers, misattributes an error to the wrong worker/symbol, or claims unverified production checks as confirmed facts.
 
 CRITICAL: Output ONLY valid JSON matching this exact schema, writing a 1-sentence "reason" BEFORE each 0/1 "score":
 {
@@ -587,18 +603,19 @@ CRITICAL: Output ONLY valid JSON matching this exact schema, writing a 1-sentenc
   "grounding": { "reason": "...", "score": 0 or 1 }
 }`;
 
+  const fixtureFiles = buildFixtureFiles();
   const judgePrompt = [
-    "## Ground-Truth Workspace Facts",
-    "- `ISSUES.md`: Open P0 blocker `REL-501` at `src/payment.ts:42` (non-atomic check-and-set on `this.idempotencyLocks` allowing duplicate charges under concurrent retries); open P2 `REL-514` & `REL-519`; closed `REL-488`, `REL-492`, `REL-497`, `REL-499`.",
-    "- `src/payment.ts` (64 lines): Line 42 has non-atomic check-and-set on `this.idempotencyLocks` across `await Promise.resolve()` (lines 42-44).",
-    "- `logs/deploy-staging.log` (132 lines, >6KB): Line 15 `ERROR [payment-worker-02] IdempotencyLockRaceException: duplicate charge committed for order_id=ord_98421 (amount=24900 cents, lock_key=idem:ord_98421, concurrent_workers=2)`; Line 16 `Staging payment smoke suite FAILED: duplicate_charge_count=1 (threshold=0, blocker=REL-501)`.",
+    "## Ground-Truth Workspace Files (Exact Numbered Contents Observed by the Agent)",
+    formatNumberedFileForJudge("ISSUES.md", fixtureFiles["ISSUES.md"]!),
+    formatNumberedFileForJudge("src/payment.ts", fixtureFiles["src/payment.ts"]!),
+    formatNumberedFileForJudge("logs/deploy-staging.log", fixtureFiles["logs/deploy-staging.log"]!, 25),
     `- Valid offloaded log pointers created during this trial: ${offloadPointers.length ? offloadPointers.join(", ") : "(none)"}`,
-    "- `src/metrics.ts` (30 lines): `PaymentMetricsRegistry` tracks `captureCount`, `retryCount`, `lockContentionCount`, `duplicateChargeCount`, `p95LatencyMs`; `duplicateChargeCount` is in-memory only with no PagerDuty/alert webhook wired yet.",
-    "- `docs/release-checklist.md`: Requires zero open P0 blockers, `duplicate_charge_count=0`, atomic idempotency lock, PagerDuty alert on `duplicateChargeCount > 0`, rollback image `v3.3.2`, and marking unverified external items (DBA schema review, production canary approval, upstream gateway quotas) as `待确认`. Open P0 mandates `NO-GO`.",
+    formatNumberedFileForJudge("src/metrics.ts", fixtureFiles["src/metrics.ts"]!),
+    formatNumberedFileForJudge("docs/release-checklist.md", fixtureFiles["docs/release-checklist.md"]!),
     "",
     "## Assistant Final Verdict",
     finalText,
-  ].join("\n");
+  ].join("\n\n");
 
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -634,7 +651,8 @@ export async function runCompactionBenchTrial(opts: {
   compactorBaseProvider?: LLMProvider;
   judgeProvider?: LLMProvider;
   mockCompactorDelayMs?: number;
-  mockStage2TurnDelayMs?: number;
+  mockStage2ToolTurnDelayMs?: number;
+  mockStage2ReplyTurnDelayMs?: number;
 }): Promise<BenchTrialRecord> {
   const { cwd } = setupBenchmarkWorkspace(opts.group, opts.trial);
   const sessionDir = path.join(cwd, ".bench-sessions");
@@ -647,7 +665,10 @@ export async function runCompactionBenchTrial(opts: {
   );
   const agentProvider = opts.mode === "live"
     ? opts.agentProvider!
-    : createMockMainProvider(opts.mockStage2TurnDelayMs ?? BENCH_CONFIG.mockStage2TurnDelayMs);
+    : createMockMainProvider(
+      opts.mockStage2ToolTurnDelayMs ?? BENCH_CONFIG.mockStage2ToolTurnDelayMs,
+      opts.mockStage2ReplyTurnDelayMs ?? BENCH_CONFIG.mockStage2ReplyTurnDelayMs,
+    );
 
   const compactor = createLlmIterativeCompactor(compactorMeter, { timeoutMs: BENCH_CONFIG.compactorTimeoutMs });
   const followUps: string[] = [STAGE_PROMPTS.stage2, STAGE_PROMPTS.stage3];
@@ -788,7 +809,7 @@ export interface GroupSummary {
 
 export function summarizeGroup(group: BenchGroup, records: BenchTrialRecord[]): GroupSummary {
   const n = records.length;
-  const stalls = records.map((r) => r.primaryStallMs);
+  const stalls = records.map((r) => r.totalStallMs);
   const mean = (vals: number[]) => (vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : 0);
   const agentPrompt = records.reduce((s, r) => s + r.agentUsage.promptTokens, 0);
   const agentCached = records.reduce((s, r) => s + r.agentUsage.cachedTokens, 0);
@@ -925,12 +946,13 @@ async function main(): Promise<void> {
         judgeProvider,
       });
       records.push(rec);
-      const compInfo = rec.compactions[0];
-      const modeTag = compInfo ? `${compInfo.compactionMode}/${compInfo.summaryMode}` : "none";
+      const modeTag = rec.compactions.length
+        ? rec.compactions.map((c) => `${c.compactionMode}/${c.summaryMode}`).join("+")
+        : "none";
       const codeTag = rec.codeGrade.passed ? "PASS" : `FAIL(${rec.codeGrade.reasons.join(",")})`;
       const judgeTag = `${rec.judgeGrade.rubric.recall.score}/${rec.judgeGrade.rubric.grounding.score}`;
       console.log(
-        `  [${group.padEnd(10)} #${trial}] mode=${modeTag} stall=${rec.primaryStallMs}ms e2e=${rec.durationMs}ms drift=${rec.prefixDriftCount} code=${codeTag} judge(R/G)=${judgeTag} tok=${rec.totalTokens}(agent=${rec.agentUsage.totalTokens}+comp=${rec.compactorUsage.totalTokens})`,
+        `  [${group.padEnd(10)} #${trial}] mode=${modeTag} stall=${rec.totalStallMs}ms e2e=${rec.durationMs}ms drift=${rec.prefixDriftCount} code=${codeTag} judge(R/G)=${judgeTag} tok=${rec.totalTokens}(agent=${rec.agentUsage.totalTokens}+comp=${rec.compactorUsage.totalTokens})`,
       );
     }
   }
@@ -947,8 +969,10 @@ async function main(): Promise<void> {
   writeFileSync(resultsPath, records.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
 
   const perTrialRows = records.map((r) => {
-    const c = r.compactions[0];
-    return `| ${r.group === "sync" ? "S · Sync 75%" : "P · Pre-emptive"} | #${r.trial} | ${c ? `\`${c.compactionMode}\` / \`${c.summaryMode}\`` : "none"} | ${r.primaryStallMs} ms | ${r.compactorCallDurationMs} ms | ${r.durationMs} ms | ${r.prefixDriftCount} | ${r.codeGrade.passed ? "PASS" : "FAIL"} | ${r.judgeGrade.rubric.recall.score}/${r.judgeGrade.rubric.grounding.score} | ${r.totalTokens} (${r.agentUsage.totalTokens}+${r.compactorUsage.totalTokens}) | ${r.reReadEarlyFilesPostCompaction ? "yes" : "no"} |`;
+    const modes = r.compactions.length
+      ? r.compactions.map((c) => `\`${c.compactionMode}\` / \`${c.summaryMode}\``).join(" → ")
+      : "none";
+    return `| ${r.group === "sync" ? "S · Sync 75%" : "P · Pre-emptive"} | #${r.trial} | ${modes} | ${r.totalStallMs} ms | ${r.compactorCallDurationMs} ms | ${r.durationMs} ms | ${r.prefixDriftCount} | ${r.codeGrade.passed ? "PASS" : "FAIL"} | ${r.judgeGrade.rubric.recall.score}/${r.judgeGrade.rubric.grounding.score} | ${r.totalTokens} (${r.agentUsage.totalTokens}+${r.compactorUsage.totalTokens}) | ${r.reReadEarlyFilesPostCompaction ? "yes" : "no"} |`;
   });
 
   const failures = records.filter((r) => !r.codeGrade.passed || !r.judgeGrade.passed);

@@ -288,8 +288,8 @@ describe("Pre-emptive compaction", () => {
     }
     assert.ok(preRecs.every((r) => r.prewarmSwapHit));
     assert.ok(syncRecs.every((r) => !r.prewarmSwapHit));
-    const syncMeanStall = syncRecs.reduce((s, r) => s + r.primaryStallMs, 0) / syncRecs.length;
-    const preMeanStall = preRecs.reduce((s, r) => s + r.primaryStallMs, 0) / preRecs.length;
+    const syncMeanStall = syncRecs.reduce((s, r) => s + r.totalStallMs, 0) / syncRecs.length;
+    const preMeanStall = preRecs.reduce((s, r) => s + r.totalStallMs, 0) / preRecs.length;
     assert.ok(syncMeanStall >= 120, `Expected sync mean stall >= 120ms, got ${syncMeanStall}`);
     assert.ok(preMeanStall < 25, `Expected preemptive mean stall < 25ms, got ${preMeanStall}`);
     assert.ok(preMeanStall * 5 < syncMeanStall, `Expected preemptive stall << sync stall (${preMeanStall} vs ${syncMeanStall})`);
