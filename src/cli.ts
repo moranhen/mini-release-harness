@@ -12,6 +12,7 @@ import { composeSystemPromptWithMemory, loadFrozenMemorySnapshot } from "./dream
 import { agentLoop } from "./loop.js";
 import { createMcpMetaTools, measureMcpPrefixOverhead, StdioMcpBridge } from "./mcp-bridge.js";
 import { createProvider, makeUsage, MockReplayProvider, parseOptionalTemp } from "./provider.js";
+import { createHarnessServer, createInteractiveMockProvider, DEFAULT_HITL_TIMEOUT_MS, DEFAULT_SERVER_PORT } from "./server.js";
 import { SessionStore } from "./session.js";
 import { composeSystemPromptWithAgentsGuide, createDefaultTools, loadWorkspaceAgentsGuide, STATIC_SYSTEM_PROMPT } from "./tools.js";
 import type { LLMProvider, PreToolHook } from "./types.js";
@@ -74,8 +75,84 @@ function createDemoProvider(mode: "pr" | "warroom", useMcp: boolean): LLMProvide
   ]);
 }
 
+async function runServe(args: string[]): Promise<void> {
+  let port = Number.parseInt(process.env.PORT ?? "", 10);
+  if (!Number.isFinite(port) || port < 0 || port > 65535) port = DEFAULT_SERVER_PORT;
+  let host = "127.0.0.1";
+  let cwd = process.cwd();
+  let sessionsDir = "sessions";
+  let memoryDir = "";
+  let useMock = false;
+  let hitlTimeoutMs = DEFAULT_HITL_TIMEOUT_MS;
+
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "serve" || a === "--serve") continue;
+    else if (a === "--mock") useMock = true;
+    else if (a === "--port" && args[i + 1]) {
+      const p = Number.parseInt(args[++i]!, 10);
+      if (!Number.isFinite(p) || p < 0 || p > 65535) throw new Error(`Invalid --port value: ${args[i]}`);
+      port = p;
+    } else if (a === "--host" && args[i + 1]) host = args[++i]!;
+    else if (a === "--cwd" && args[i + 1]) cwd = args[++i]!;
+    else if (a === "--sessions-dir" && args[i + 1]) sessionsDir = args[++i]!;
+    else if (a === "--memory-dir" && args[i + 1]) memoryDir = args[++i]!;
+    else if (a === "--hitl-timeout-ms" && args[i + 1]) {
+      const ms = Number.parseInt(args[++i]!, 10);
+      if (!Number.isFinite(ms) || ms <= 0) throw new Error(`Invalid --hitl-timeout-ms value: ${args[i]}`);
+      hitlTimeoutMs = ms;
+    }
+  }
+
+  const baseUrl = process.env.LLM_BASE_URL?.trim() || "https://api.deepseek.com";
+  const apiKey = process.env.LLM_API_KEY?.trim();
+  if (!useMock && !apiKey && !baseUrl.includes("localhost") && !baseUrl.includes("127.0.0.1")) {
+    throw new Error("Missing LLM_API_KEY in .env (or pass --mock for offline dashboard demo).");
+  }
+
+  const provider = useMock
+    ? createInteractiveMockProvider()
+    : createProvider({
+      baseUrl,
+      model: process.env.LLM_MODEL?.trim() || "deepseek-chat",
+      apiKey,
+      temperature: parseOptionalTemp(process.env.LLM_TEMPERATURE),
+      apiFormat: process.env.LLM_API_FORMAT,
+    });
+
+  const server = createHarnessServer({
+    host,
+    port,
+    workspaceRoot: cwd,
+    sessionsDir,
+    ...(memoryDir ? { memoryDir } : {}),
+    hitlTimeoutMs,
+    provider,
+    modeLabel: useMock ? "mock" : "live",
+  });
+
+  const bound = await server.listen(port);
+  console.log(`[server] mini-release-harness v3 listening on ${bound.url}`);
+  console.log(`[server] mode=${useMock ? "mock" : "live"} | workspace=${server.workspaceRoot} | sessions=${server.sessionsDir} | hitl_timeout=${hitlTimeoutMs}ms`);
+  console.log(`[server] Open ${bound.url} in your browser for the Observability + Async HITL Dashboard.`);
+
+  let shuttingDown = false;
+  const shutdown = (sig: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`\n[server] Received ${sig}, shutting down gracefully...`);
+    void server.close().then(() => process.exit(0));
+  };
+  process.on("SIGINT", () => shutdown("SIGINT"));
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
+}
+
 async function main() {
   const args = process.argv.slice(2);
+  if (args[0] === "serve" || args.includes("--serve")) {
+    await runServe(args);
+    return;
+  }
   let mode: "pr" | "warroom" = "warroom", cwd = process.cwd(), sessionId = "", memoryDir = "", useMock = false, useMcp = false, hitl: "prompt" | "deny" | "approve" = "prompt";
   const promptParts: string[] = [];
   for (let i = 0; i < args.length; i++) {

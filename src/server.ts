@@ -1,0 +1,938 @@
+/**
+ * 原生 HTTP + SSE 多会话服务端与异步 HITL 网关（src/server.ts）
+ * - 架构位置：基于 Node.js 原生 node:http 构建的零框架服务端层，完整复用 agentLoop、SessionStore、4 个热层工具与静态前缀守护。
+ * - 核心不变量 1：跨会话并发隔离（每 session 独立 agentLoop + AbortController）；同会话严格单活锁，运行中追加消息自动进入 steering 队列。
+ * - 核心不变量 2：所有事件先落盘 JSONL 分配单调递增 seq 再推送 SSE（支持 Last-Event-ID 无重复补发）；异步 HITL 审批幂等且超时自动 Fail-Closed 拒绝。
+ */
+import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { existsSync, realpathSync, statSync } from "node:fs";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+import path from "node:path";
+import { z } from "zod";
+import type { CompactionSummarizer } from "./context.js";
+import { renderDashboardHtml } from "./dashboard.js";
+import { composeSystemPromptWithMemory, loadFrozenMemorySnapshot } from "./dream.js";
+import { agentLoop } from "./loop.js";
+import { makeUsage, MockReplayProvider } from "./provider.js";
+import { isValidSessionId, listSessions, SessionStore } from "./session.js";
+import { composeSystemPromptWithAgentsGuide, createDefaultTools, loadWorkspaceAgentsGuide, safePath, STATIC_SYSTEM_PROMPT } from "./tools.js";
+import type {
+  LLMProvider,
+  PreToolDecision,
+  PreToolHook,
+  SessionEvent,
+  SessionMetrics,
+  SessionStatus,
+  SessionSummary,
+  ToolDef,
+} from "./types.js";
+
+export const DEFAULT_SERVER_PORT = 3789;
+export const DEFAULT_MAX_BODY_BYTES = 256 * 1024;
+export const DEFAULT_HITL_TIMEOUT_MS = 5 * 60 * 1000;
+export const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000;
+
+export interface ProviderFactoryContext {
+  sessionId: string;
+  prompt: string;
+  runCount: number;
+}
+
+export type ProviderSource = LLMProvider | ((ctx: ProviderFactoryContext) => LLMProvider);
+
+export interface HarnessServerOptions {
+  host?: string;
+  port?: number;
+  sessionsDir?: string;
+  workspaceRoot?: string;
+  allowExternalWorkspaces?: boolean;
+  provider: ProviderSource;
+  tools?: ToolDef[] | (() => ToolDef[]);
+  staticSystemPrompt?: string;
+  includeAgentsGuide?: boolean;
+  memoryDir?: string;
+  maxBodyBytes?: number;
+  hitlTimeoutMs?: number;
+  heartbeatIntervalMs?: number;
+  maxTurns?: number;
+  maxConsecutiveToolFailures?: number;
+  toolTimeoutMs?: number;
+  contextWindowTokens?: number;
+  compactThreshold?: number;
+  keepRecentMessages?: number;
+  compactor?: CompactionSummarizer;
+  offloadMaxBytes?: number;
+  prefixDriftMode?: "error" | "warn";
+  modeLabel?: string;
+}
+
+export interface PendingHitlPublic {
+  approvalId: string;
+  toolCallId: string;
+  toolName: string;
+  args: unknown;
+  reason: string;
+  createdAt: string;
+  timeoutMs: number;
+  expiresAt: string;
+}
+
+export interface SessionDetailResponse {
+  sessionId: string;
+  title: string;
+  workspaceRoot: string;
+  status: SessionStatus;
+  createdAt: string;
+  updatedAt: string;
+  lastSeq: number;
+  lastError?: string;
+  messages: ReturnType<SessionStore["loadMessages"]>;
+  pendingHitl: PendingHitlPublic[];
+  metrics: SessionMetrics;
+  summary: SessionSummary;
+}
+
+interface PendingHitlEntry extends PendingHitlPublic {
+  resolved: boolean;
+  resolve: (decision: PreToolDecision) => void;
+  timer: ReturnType<typeof setTimeout>;
+  cleanupAbort?: () => void;
+}
+
+interface ResolvedHitlEntry {
+  approved: boolean;
+  reason: string;
+  timedOut?: boolean;
+  resolvedAt: string;
+}
+
+interface SessionRuntime {
+  store: SessionStore;
+  workspaceRoot: string;
+  frozenSystemPrompt: string;
+  status: SessionStatus;
+  abortController: AbortController | null;
+  steeringQueue: string[];
+  activeRun: Promise<void> | null;
+  runCount: number;
+  pendingHitl: Map<string, PendingHitlEntry>;
+  resolvedHitl: Map<string, ResolvedHitlEntry>;
+  lastError?: string;
+}
+
+const CreateSessionSchema = z.object({
+  sessionId: z.string().min(1).max(64).optional(),
+  title: z.string().max(120).optional(),
+  workspaceRoot: z.string().min(1).max(512).optional(),
+});
+
+const PostMessageSchema = z.object({
+  content: z.string().refine((s) => s.trim().length > 0, "Message content must be non-empty"),
+});
+
+const HitlDecisionSchema = z.object({
+  approved: z.boolean(),
+  reason: z.string().max(500).optional(),
+});
+
+class HttpError extends Error {
+  constructor(readonly statusCode: number, message: string, readonly extra?: Record<string, unknown>) {
+    super(message);
+    this.name = "HttpError";
+  }
+}
+
+function currentBranch(cwd: string): string {
+  try { return execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); }
+  catch { return "unknown"; }
+}
+
+function formatSseEvent(event: SessionEvent): string {
+  return `id: ${event.seq}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
+}
+
+function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
+  if (res.writableEnded) return;
+  const payload = JSON.stringify(body);
+  res.writeHead(statusCode, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "Content-Length": Buffer.byteLength(payload),
+  });
+  res.end(payload);
+}
+
+// 有界 JSON 请求体读取：同时校验 Content-Length 与流式累计字节数，超限立即抛出 413 防止 OOM
+async function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<unknown> {
+  const clHeader = req.headers["content-length"];
+  if (clHeader !== undefined) {
+    const parsedLen = Number.parseInt(Array.isArray(clHeader) ? clHeader[0] ?? "" : clHeader, 10);
+    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      throw new HttpError(413, `Request body exceeds limit of ${maxBytes} bytes`);
+    }
+  }
+  return await new Promise<unknown>((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+    req.on("data", (chunk: Buffer | string) => {
+      if (settled) return;
+      const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+      total += buf.length;
+      if (total > maxBytes) {
+        fail(new HttpError(413, `Request body exceeds limit of ${maxBytes} bytes`));
+        req.pause();
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.on("end", () => {
+      if (settled) return;
+      settled = true;
+      const raw = Buffer.concat(chunks).toString("utf8").trim();
+      if (!raw) { resolve({}); return; }
+      try { resolve(JSON.parse(raw)); }
+      catch { reject(new HttpError(400, "Invalid JSON request body")); }
+    });
+    req.on("error", (err) => fail(err));
+  });
+}
+
+// 交互式零 API Key 演示 Provider（供 `npm run serve -- --mock` 使用）：根据提示自动演示 Read-only PR Review 或触发真实异步 HITL 审批的 Release Warroom
+export function createInteractiveMockProvider(opts: { delayMs?: number } = {}): (ctx: ProviderFactoryContext) => LLMProvider {
+  const delayMs = opts.delayMs ?? 120;
+  const pause = async (signal?: AbortSignal) => {
+    if (delayMs <= 0) return;
+    await new Promise<void>((resolve, reject) => {
+      if (signal?.aborted) { reject(new Error("Aborted")); return; }
+      const onAbort = () => { clearTimeout(t); reject(new Error("Aborted")); };
+      const t = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, delayMs);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  };
+
+  return ({ prompt }) => {
+    const lower = prompt.toLowerCase();
+    const isPrOnly = /\b(pr|pull request|review)\b/.test(lower) && !/\b(release|warroom|publish|draft)\b/.test(lower);
+    if (isPrOnly) {
+      return new MockReplayProvider([
+        async (req) => {
+          await pause(req.signal);
+          return {
+            message: {
+              role: "assistant",
+              content: null,
+              tool_calls: [
+                { id: "mock_pr_1", name: "read_file", arguments: JSON.stringify({ path: "skills/pr-review.md", startLine: 1, endLine: 40 }) },
+                { id: "mock_pr_2", name: "collect_release_context", arguments: JSON.stringify({ maxCommits: 8 }) },
+              ],
+            },
+            usage: makeUsage({ promptTokens: 960, completionTokens: 44, cachedTokens: 0 }),
+          };
+        },
+        async (req) => {
+          await pause(req.signal);
+          return {
+            message: {
+              role: "assistant",
+              content: "## PR Review Summary (Demo Mock)\n- Loaded cold SOP `skills/pr-review.md` and ran parallel `collect_release_context`.\n- Zero KV-cache prefix drift across turns; runtime metadata isolated to user tail.\n- 待确认: 请在合并前确认完整回归测试与变更负责人签收。",
+            },
+            usage: makeUsage({ promptTokens: 1620, completionTokens: 82, cachedTokens: 1180 }),
+          };
+        },
+      ]);
+    }
+
+    return new MockReplayProvider([
+      async (req) => {
+        await pause(req.signal);
+        return {
+          message: {
+            role: "assistant",
+            content: null,
+            tool_calls: [
+              { id: "mock_wr_1", name: "read_file", arguments: JSON.stringify({ path: "skills/release-warroom.md", startLine: 1, endLine: 40 }) },
+              { id: "mock_wr_2", name: "collect_release_context", arguments: JSON.stringify({ maxCommits: 10 }) },
+            ],
+          },
+          usage: makeUsage({ promptTokens: 920, completionTokens: 48, cachedTokens: 0 }),
+        };
+      },
+      async (req) => {
+        await pause(req.signal);
+        return {
+          message: {
+            role: "assistant",
+            content: null,
+            tool_calls: [
+              {
+                id: "mock_wr_3",
+                name: "publish_release_draft",
+                arguments: JSON.stringify({
+                  version: "v0.1.0-rc1",
+                  title: "Release Warroom Draft",
+                  body: "Automated release readiness draft generated via mini-release-harness v3.",
+                }),
+              },
+            ],
+          },
+          usage: makeUsage({ promptTokens: 1580, completionTokens: 46, cachedTokens: 1120 }),
+        };
+      },
+      async (req) => {
+        await pause(req.signal);
+        const toolOut = [...req.messages].reverse().find((m) => m.role === "tool")?.content ?? "";
+        return {
+          message: {
+            role: "assistant",
+            content: `## Release Warroom Report (Demo Mock)\n- Cold SOP: \`skills/release-warroom.md\`\n- Parallel context collected via \`collect_release_context\`\n- Async HITL Gate outcome: ${toolOut}\n- 待确认: 线上压测与回滚演练记录需人工最终签收。`,
+          },
+          usage: makeUsage({ promptTokens: 1710, completionTokens: 84, cachedTokens: 1560 }),
+        };
+      },
+    ]);
+  };
+}
+
+export class HarnessServer {
+  readonly host: string;
+  readonly sessionsDir: string;
+  readonly workspaceRoot: string;
+  private readonly opts: HarnessServerOptions;
+  private readonly maxBodyBytes: number;
+  private readonly hitlTimeoutMs: number;
+  private readonly heartbeatIntervalMs: number;
+  private readonly server: Server;
+  private readonly runtimes = new Map<string, SessionRuntime>();
+  private readonly sseCleanups = new Set<() => void>();
+  private closed = false;
+
+  constructor(opts: HarnessServerOptions) {
+    this.opts = opts;
+    this.host = opts.host ?? "127.0.0.1";
+    this.sessionsDir = opts.sessionsDir ?? "sessions";
+    this.workspaceRoot = realpathSync(path.resolve(opts.workspaceRoot ?? process.cwd()));
+    this.maxBodyBytes = opts.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
+    this.hitlTimeoutMs = opts.hitlTimeoutMs ?? DEFAULT_HITL_TIMEOUT_MS;
+    this.heartbeatIntervalMs = opts.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
+    this.server = createServer((req, res) => {
+      void this.handleRequest(req, res).catch((err) => {
+        if (err instanceof HttpError) {
+          sendJson(res, err.statusCode, { error: err.message, ...(err.extra ?? {}) });
+        } else {
+          sendJson(res, 500, { error: (err as Error).message || "Internal server error" });
+        }
+      });
+    });
+  }
+
+  async listen(port = this.opts.port ?? DEFAULT_SERVER_PORT): Promise<{ host: string; port: number; url: string }> {
+    await new Promise<void>((resolve, reject) => {
+      const onError = (err: Error) => { this.server.off("listening", onListening); reject(err); };
+      const onListening = () => { this.server.off("error", onError); resolve(); };
+      this.server.once("error", onError);
+      this.server.once("listening", onListening);
+      this.server.listen(port, this.host);
+    });
+    const addr = this.server.address() as AddressInfo;
+    return { host: this.host, port: addr.port, url: `http://${this.host}:${addr.port}` };
+  }
+
+  get address(): { host: string; port: number; url: string } | null {
+    const addr = this.server.address();
+    if (!addr || typeof addr === "string") return null;
+    return { host: this.host, port: addr.port, url: `http://${this.host}:${addr.port}` };
+  }
+
+  // 优雅关闭：中止所有活跃会话与 HITL 定时器、释放所有 SSE 长连接与心跳定时器，避免进程或单测残留悬挂句柄
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+
+    for (const cleanup of [...this.sseCleanups]) cleanup();
+    this.sseCleanups.clear();
+
+    const activePromises: Promise<void>[] = [];
+    for (const rt of this.runtimes.values()) {
+      rt.steeringQueue.length = 0;
+      for (const entry of [...rt.pendingHitl.values()]) {
+        this.finalizePendingHitl(rt, entry, false, "Server shutting down", false);
+      }
+      rt.abortController?.abort();
+      if (rt.activeRun) activePromises.push(rt.activeRun.catch(() => {}));
+    }
+
+    await Promise.allSettled(activePromises);
+    await new Promise<void>((resolve) => {
+      this.server.close(() => resolve());
+      this.server.closeIdleConnections?.();
+      this.server.closeAllConnections?.();
+    });
+  }
+
+  private resolveWorkspace(requested?: string): string {
+    if (!requested) return this.workspaceRoot;
+    let candidate: string;
+    if (this.opts.allowExternalWorkspaces) {
+      candidate = path.resolve(this.workspaceRoot, requested);
+    } else {
+      try { candidate = safePath(this.workspaceRoot, requested); }
+      catch { throw new HttpError(400, `workspaceRoot escapes configured server workspace: ${requested}`); }
+    }
+    if (!existsSync(candidate) || !statSync(candidate).isDirectory()) {
+      throw new HttpError(400, `workspaceRoot does not exist or is not a directory: ${requested}`);
+    }
+    return realpathSync(candidate);
+  }
+
+  private buildFrozenSystemPrompt(workspaceRoot: string): string {
+    const base = this.opts.staticSystemPrompt ?? STATIC_SYSTEM_PROMPT;
+    const withAgents = this.opts.includeAgentsGuide === false
+      ? base
+      : composeSystemPromptWithAgentsGuide(base, loadWorkspaceAgentsGuide(workspaceRoot));
+    const snapshot = this.opts.memoryDir ? loadFrozenMemorySnapshot(this.opts.memoryDir) : undefined;
+    return composeSystemPromptWithMemory(withAgents, snapshot);
+  }
+
+  private getRuntimeOverride = (sessionId: string): { status?: SessionStatus; pendingHitlCount?: number; lastError?: string } | undefined => {
+    const rt = this.runtimes.get(sessionId);
+    if (!rt) return undefined;
+    return { status: rt.status, pendingHitlCount: rt.pendingHitl.size, lastError: rt.lastError };
+  };
+
+  private loadOrInitRuntime(sessionId: string): SessionRuntime {
+    const existing = this.runtimes.get(sessionId);
+    if (existing) return existing;
+
+    const store = new SessionStore(sessionId, this.sessionsDir, { strictId: true });
+    if (!store.exists()) throw new HttpError(404, `Session not found: ${sessionId}`);
+
+    const summary = store.getSummary();
+    let workspaceRoot = this.workspaceRoot;
+    if (summary.workspaceRoot && existsSync(summary.workspaceRoot)) {
+      try { workspaceRoot = this.resolveWorkspace(summary.workspaceRoot); }
+      catch { workspaceRoot = this.workspaceRoot; }
+    }
+
+    const rt: SessionRuntime = {
+      store,
+      workspaceRoot,
+      frozenSystemPrompt: this.buildFrozenSystemPrompt(workspaceRoot),
+      status: summary.status === "error" ? "error" : "idle",
+      abortController: null,
+      steeringQueue: [],
+      activeRun: null,
+      runCount: 0,
+      pendingHitl: new Map(),
+      resolvedHitl: new Map(),
+      lastError: summary.lastError,
+    };
+    this.runtimes.set(sessionId, rt);
+    return rt;
+  }
+
+  private toPublicPendingHitl(rt: SessionRuntime): PendingHitlPublic[] {
+    return [...rt.pendingHitl.values()].map(({ approvalId, toolCallId, toolName, args, reason, createdAt, timeoutMs, expiresAt }) => ({
+      approvalId, toolCallId, toolName, args, reason, createdAt, timeoutMs, expiresAt,
+    }));
+  }
+
+  private buildSessionDetail(rt: SessionRuntime): SessionDetailResponse {
+    const summary = rt.store.getSummary(this.getRuntimeOverride(rt.store.id));
+    const metrics = rt.store.getMetrics();
+    return {
+      sessionId: rt.store.id,
+      title: summary.title,
+      workspaceRoot: rt.workspaceRoot,
+      status: summary.status,
+      createdAt: summary.createdAt,
+      updatedAt: summary.updatedAt,
+      lastSeq: summary.lastSeq,
+      ...(summary.lastError ? { lastError: summary.lastError } : {}),
+      messages: rt.store.loadMessages(),
+      pendingHitl: this.toPublicPendingHitl(rt),
+      metrics,
+      summary,
+    };
+  }
+
+  // 解析并校验 URL 路径：先对原始未归一化路径做穿越检查，再按段匹配并强制校验 sessionId 合法性
+  private parseSessionRoute(rawUrl: string): { kind: "root" | "health" | "sessions" | "detail" | "messages" | "events" | "abort" | "hitl"; sessionId?: string; approvalId?: string; query: URLSearchParams } | null {
+    const [rawPath = "/", rawQuery = ""] = rawUrl.split("?");
+    const query = new URLSearchParams(rawQuery);
+    if (rawPath === "/" || rawPath === "/index.html") return { kind: "root", query };
+    if (rawPath === "/api/health") return { kind: "health", query };
+    if (rawPath === "/api/sessions" || rawPath === "/api/sessions/") return { kind: "sessions", query };
+
+    if (!rawPath.startsWith("/api/sessions/")) return null;
+    // 在任何 URL 归一化之前拦截原始路径中的 ".." 或编码斜杠，确保路径穿越请求固定返回 400
+    if (rawPath.includes("..")) throw new HttpError(400, "Invalid sessionId: path traversal is forbidden");
+
+    const segments = rawPath.slice("/api/sessions/".length).split("/").filter((s, idx, arr) => !(idx === arr.length - 1 && s === ""));
+    if (!segments.length) return { kind: "sessions", query };
+
+    const rawId = segments[0]!;
+    let sessionId: string;
+    try { sessionId = decodeURIComponent(rawId); }
+    catch { throw new HttpError(400, "Invalid sessionId encoding"); }
+    if (!isValidSessionId(sessionId)) {
+      throw new HttpError(400, `Invalid sessionId "${sessionId}": must match ^[a-zA-Z0-9_-]{1,64}$`);
+    }
+
+    if (segments.length === 1) return { kind: "detail", sessionId, query };
+    if (segments.length === 2 && segments[1] === "messages") return { kind: "messages", sessionId, query };
+    if (segments.length === 2 && segments[1] === "events") return { kind: "events", sessionId, query };
+    if (segments.length === 2 && segments[1] === "abort") return { kind: "abort", sessionId, query };
+    if (segments.length === 3 && segments[1] === "hitl") {
+      let approvalId: string;
+      try { approvalId = decodeURIComponent(segments[2]!); }
+      catch { throw new HttpError(400, "Invalid approvalId encoding"); }
+      if (!approvalId || approvalId.length > 128) throw new HttpError(400, "Invalid approvalId");
+      return { kind: "hitl", sessionId, approvalId, query };
+    }
+    return null;
+  }
+
+  private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const method = (req.method ?? "GET").toUpperCase();
+    const route = this.parseSessionRoute(req.url ?? "/");
+    if (!route) { sendJson(res, 404, { error: "Not found" }); return; }
+
+    switch (route.kind) {
+      case "root": {
+        if (method !== "GET") { sendJson(res, 405, { error: "Method not allowed" }); return; }
+        const html = renderDashboardHtml({ modeLabel: this.opts.modeLabel ?? "live" });
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+        res.end(html);
+        return;
+      }
+
+      case "health": {
+        if (method !== "GET") { sendJson(res, 405, { error: "Method not allowed" }); return; }
+        sendJson(res, 200, { ok: true, mode: this.opts.modeLabel ?? "live", sessionsDir: this.sessionsDir, workspaceRoot: this.workspaceRoot });
+        return;
+      }
+
+      case "sessions": {
+        if (method === "GET") {
+          const sessions = listSessions(this.sessionsDir, this.getRuntimeOverride);
+          sendJson(res, 200, { sessions });
+          return;
+        }
+        if (method === "POST") {
+          const body = await readJsonBody(req, this.maxBodyBytes);
+          const parsed = CreateSessionSchema.safeParse(body);
+          if (!parsed.success) throw new HttpError(400, `Invalid request body: ${parsed.error.message}`);
+          const sessionId = parsed.data.sessionId ?? `sess_${Date.now().toString(36)}_${randomBytes(4).toString("hex")}`;
+          if (!isValidSessionId(sessionId)) {
+            throw new HttpError(400, `Invalid sessionId "${sessionId}": must match ^[a-zA-Z0-9_-]{1,64}$`);
+          }
+          const store = new SessionStore(sessionId, this.sessionsDir, { strictId: true });
+          if (this.runtimes.has(sessionId) || store.exists()) {
+            throw new HttpError(409, `Session already exists: ${sessionId}`);
+          }
+          const workspaceRoot = this.resolveWorkspace(parsed.data.workspaceRoot);
+          store.ensureInitialized();
+          store.append({
+            type: "session_meta",
+            ...(parsed.data.title?.trim() ? { title: parsed.data.title.trim() } : {}),
+            workspaceRoot,
+            ...(this.opts.modeLabel ? { mode: this.opts.modeLabel } : {}),
+          });
+          const rt: SessionRuntime = {
+            store,
+            workspaceRoot,
+            frozenSystemPrompt: this.buildFrozenSystemPrompt(workspaceRoot),
+            status: "idle",
+            abortController: null,
+            steeringQueue: [],
+            activeRun: null,
+            runCount: 0,
+            pendingHitl: new Map(),
+            resolvedHitl: new Map(),
+          };
+          this.runtimes.set(sessionId, rt);
+          sendJson(res, 201, store.getSummary(this.getRuntimeOverride(sessionId)));
+          return;
+        }
+        sendJson(res, 405, { error: "Method not allowed" });
+        return;
+      }
+
+      case "detail": {
+        if (method !== "GET") { sendJson(res, 405, { error: "Method not allowed" }); return; }
+        const rt = this.loadOrInitRuntime(route.sessionId!);
+        sendJson(res, 200, this.buildSessionDetail(rt));
+        return;
+      }
+
+      case "messages": {
+        if (method !== "POST") { sendJson(res, 405, { error: "Method not allowed" }); return; }
+        const rt = this.loadOrInitRuntime(route.sessionId!);
+        const body = await readJsonBody(req, this.maxBodyBytes);
+        const parsed = PostMessageSchema.safeParse(body);
+        if (!parsed.success) throw new HttpError(400, `Invalid message payload: ${parsed.error.message}`);
+        const content = parsed.data.content.trim();
+
+        // 等待 HITL 审批期间显式返回 409，避免新消息绕过人工审批门禁或制造状态歧义
+        if (rt.status === "waiting_hitl") {
+          sendJson(res, 409, {
+            error: "Session is waiting for HITL approval; resolve pending HITL request before sending a new message.",
+            sessionId: rt.store.id,
+            status: rt.status,
+            pendingHitl: this.toPublicPendingHitl(rt),
+          });
+          return;
+        }
+
+        // 同会话单活并发保护：已有运行中 agentLoop 时不启动第二个循环，直接入队 live steering
+        if (rt.status === "running" && rt.activeRun) {
+          rt.steeringQueue.push(content);
+          sendJson(res, 202, { sessionId: rt.store.id, status: "running", queued: "steering" });
+          return;
+        }
+
+        this.startSessionRun(rt, content);
+        sendJson(res, 202, { sessionId: rt.store.id, status: "running", queued: false });
+        return;
+      }
+
+      case "events": {
+        if (method !== "GET") { sendJson(res, 405, { error: "Method not allowed" }); return; }
+        const rt = this.loadOrInitRuntime(route.sessionId!);
+        this.handleSse(req, res, rt, route.query);
+        return;
+      }
+
+      case "hitl": {
+        if (method !== "POST") { sendJson(res, 405, { error: "Method not allowed" }); return; }
+        const rt = this.loadOrInitRuntime(route.sessionId!);
+        const body = await readJsonBody(req, this.maxBodyBytes);
+        const parsed = HitlDecisionSchema.safeParse(body);
+        if (!parsed.success) throw new HttpError(400, `Invalid HITL payload: ${parsed.error.message}`);
+
+        const approvalId = route.approvalId!;
+        const approved = parsed.data.approved;
+        const reason = parsed.data.reason?.trim() || (approved ? "Approved by operator" : "Denied by operator");
+
+        const pending = rt.pendingHitl.get(approvalId);
+        if (pending && !pending.resolved) {
+          this.finalizePendingHitl(rt, pending, approved, reason, false);
+          sendJson(res, 200, {
+            ok: true,
+            alreadyResolved: false,
+            idempotent: false,
+            approvalId,
+            approved,
+            reason,
+            status: rt.status,
+          });
+          return;
+        }
+
+        // 幂等检查：从内存缓存或持久化 JSONL 历史中查找是否已审批/超时，绝不重复触发执行
+        const prior = this.findResolvedHitl(rt, approvalId);
+        if (prior) {
+          if (prior.approved === approved) {
+            sendJson(res, 200, {
+              ok: true,
+              alreadyResolved: true,
+              idempotent: true,
+              approvalId,
+              approved: prior.approved,
+              reason: prior.reason,
+              timedOut: Boolean(prior.timedOut),
+              status: rt.status,
+            });
+          } else {
+            sendJson(res, 409, {
+              ok: false,
+              error: "HITL approval already resolved with a different decision",
+              alreadyResolved: true,
+              idempotent: true,
+              approvalId,
+              approved: prior.approved,
+              reason: prior.reason,
+              timedOut: Boolean(prior.timedOut),
+              status: rt.status,
+            });
+          }
+          return;
+        }
+
+        sendJson(res, 404, { error: `HITL approval not found: ${approvalId}`, approvalId });
+        return;
+      }
+
+      case "abort": {
+        if (method !== "POST") { sendJson(res, 405, { error: "Method not allowed" }); return; }
+        const rt = this.loadOrInitRuntime(route.sessionId!);
+        if (rt.abortController && (rt.status === "running" || rt.status === "waiting_hitl")) {
+          rt.steeringQueue.length = 0;
+          rt.abortController.abort();
+          sendJson(res, 200, { sessionId: rt.store.id, aborted: true, status: rt.status });
+          return;
+        }
+        sendJson(res, 200, { sessionId: rt.store.id, aborted: false, status: rt.status });
+        return;
+      }
+    }
+  }
+
+  private handleSse(req: IncomingMessage, res: ServerResponse, rt: SessionRuntime, query: URLSearchParams): void {
+    const rawHeader = req.headers["last-event-id"];
+    const headerVal = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
+    const rawId = headerVal ?? query.get("lastEventId") ?? "0";
+    const parsedId = Number.parseInt(rawId, 10);
+    const lastEventId = Number.isFinite(parsedId) && parsedId > 0 ? parsedId : 0;
+
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      "Connection": "keep-alive",
+      "X-Accel-Buffering": "no",
+    });
+    res.flushHeaders?.();
+    res.write("retry: 2000\n\n");
+
+    let lastSentSeq = lastEventId;
+    // 同步回放磁盘上 seq > lastEventId 的事件并紧接着注册内存订阅，单线程事件循环内零竞态、零重复、零漏推
+    for (const ev of rt.store.getEventsAfter(lastEventId)) {
+      if (res.writableEnded) return;
+      res.write(formatSseEvent(ev));
+      lastSentSeq = Math.max(lastSentSeq, ev.seq);
+    }
+
+    const unsubscribe = rt.store.subscribe((ev) => {
+      if (res.writableEnded || ev.seq <= lastSentSeq) return;
+      lastSentSeq = ev.seq;
+      res.write(formatSseEvent(ev));
+    });
+
+    const heartbeat = setInterval(() => {
+      if (!res.writableEnded) res.write(": heartbeat\n\n");
+    }, this.heartbeatIntervalMs);
+
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      clearInterval(heartbeat);
+      unsubscribe();
+      this.sseCleanups.delete(cleanup);
+      if (!res.writableEnded) res.end();
+    };
+
+    this.sseCleanups.add(cleanup);
+    req.once("close", cleanup);
+    res.once("close", cleanup);
+  }
+
+  private findResolvedHitl(rt: SessionRuntime, approvalId: string): ResolvedHitlEntry | undefined {
+    const cached = rt.resolvedHitl.get(approvalId);
+    if (cached) return cached;
+    for (const ev of rt.store.getEvents()) {
+      if (ev.type === "hitl_resolved" && ev.approvalId === approvalId) {
+        const entry: ResolvedHitlEntry = {
+          approved: ev.approved,
+          reason: ev.reason,
+          timedOut: ev.timedOut,
+          resolvedAt: ev.ts,
+        };
+        rt.resolvedHitl.set(approvalId, entry);
+        return entry;
+      }
+    }
+    return undefined;
+  }
+
+  private finalizePendingHitl(
+    rt: SessionRuntime,
+    entry: PendingHitlEntry,
+    approved: boolean,
+    reason: string,
+    timedOut: boolean,
+  ): void {
+    if (entry.resolved) return;
+    entry.resolved = true;
+    clearTimeout(entry.timer);
+    entry.cleanupAbort?.();
+    rt.pendingHitl.delete(entry.approvalId);
+    rt.resolvedHitl.set(entry.approvalId, {
+      approved,
+      reason,
+      timedOut,
+      resolvedAt: new Date().toISOString(),
+    });
+    if (rt.status === "waiting_hitl") {
+      rt.status = rt.pendingHitl.size > 0 ? "waiting_hitl" : "running";
+    }
+    rt.store.append({
+      type: "hitl_resolved",
+      approvalId: entry.approvalId,
+      toolCallId: entry.toolCallId,
+      toolName: entry.toolName,
+      approved,
+      reason,
+      ...(timedOut ? { timedOut: true } : {}),
+    });
+    entry.resolve(approved ? { allow: true } : { allow: false, reason });
+  }
+
+  private createAsyncHitlHook(rt: SessionRuntime): PreToolHook {
+    return async ({ id, name, args, highRisk }, ctx): Promise<PreToolDecision> => {
+      if (!highRisk) return { allow: true };
+      if (ctx.signal?.aborted) return { allow: false, reason: "Session aborted before HITL confirmation" };
+
+      const approvalId = `hitl_${randomBytes(6).toString("hex")}`;
+      const timeoutMs = this.hitlTimeoutMs;
+      const createdAt = new Date().toISOString();
+      const expiresAt = new Date(Date.now() + timeoutMs).toISOString();
+      const reason = `High-risk tool "${name}" requires explicit operator approval (Fail-Closed after ${timeoutMs}ms).`;
+
+      return await new Promise<PreToolDecision>((resolve) => {
+        const entry: PendingHitlEntry = {
+          approvalId,
+          toolCallId: id,
+          toolName: name,
+          args,
+          reason,
+          createdAt,
+          timeoutMs,
+          expiresAt,
+          resolved: false,
+          resolve,
+          timer: setTimeout(() => {
+            this.finalizePendingHitl(rt, entry, false, `HITL confirmation timed out after ${timeoutMs}ms (fail-closed)`, true);
+          }, timeoutMs),
+        };
+
+        if (ctx.signal) {
+          const onAbort = () => {
+            this.finalizePendingHitl(rt, entry, false, "Session aborted while waiting for HITL approval", false);
+          };
+          ctx.signal.addEventListener("abort", onAbort, { once: true });
+          entry.cleanupAbort = () => ctx.signal?.removeEventListener("abort", onAbort);
+        }
+
+        rt.pendingHitl.set(approvalId, entry);
+        rt.status = "waiting_hitl";
+        rt.store.append({
+          type: "hitl_required",
+          approvalId,
+          toolCallId: id,
+          toolName: name,
+          args,
+          reason,
+          timeoutMs,
+          expiresAt,
+        });
+      });
+    };
+  }
+
+  private resolveProvider(rt: SessionRuntime, prompt: string): LLMProvider {
+    if (typeof this.opts.provider === "function") {
+      return this.opts.provider({ sessionId: rt.store.id, prompt, runCount: rt.runCount });
+    }
+    return this.opts.provider;
+  }
+
+  private resolveTools(): ToolDef[] {
+    if (!this.opts.tools) return createDefaultTools();
+    return typeof this.opts.tools === "function" ? this.opts.tools() : this.opts.tools;
+  }
+
+  private startSessionRun(rt: SessionRuntime, initialPrompt: string): void {
+    const ac = new AbortController();
+    rt.status = "running";
+    rt.lastError = undefined;
+    rt.abortController = ac;
+    rt.runCount++;
+
+    const runPromise = (async () => {
+      let currentPrompt: string | undefined = initialPrompt;
+      try {
+        while (currentPrompt !== undefined) {
+          const provider = this.resolveProvider(rt, currentPrompt);
+          const tools = this.resolveTools();
+          const result = await agentLoop({
+            provider,
+            staticSystemPrompt: rt.frozenSystemPrompt,
+            tools,
+            initialPrompt: currentPrompt,
+            cwd: rt.workspaceRoot,
+            session: rt.store,
+            signal: ac.signal,
+            preToolHook: this.createAsyncHitlHook(rt),
+            // steering 与 followUp 共享同一 FIFO 队列：多工具调用中途立即由 steering 接管，无工具尾轮由 followUp 无缝续接，彻底杜绝消息丢失
+            dequeueSteering: () => rt.steeringQueue.shift(),
+            dequeueFollowUp: () => rt.steeringQueue.shift(),
+            maxTurns: this.opts.maxTurns,
+            maxConsecutiveToolFailures: this.opts.maxConsecutiveToolFailures,
+            toolTimeoutMs: this.opts.toolTimeoutMs,
+            contextWindowTokens: this.opts.contextWindowTokens,
+            compactThreshold: this.opts.compactThreshold,
+            keepRecentMessages: this.opts.keepRecentMessages,
+            compactor: this.opts.compactor,
+            offloadMaxBytes: this.opts.offloadMaxBytes,
+            prefixDriftMode: this.opts.prefixDriftMode,
+            runtimeMetadata: () => ({
+              sessionId: rt.store.id,
+              branch: currentBranch(rt.workspaceRoot),
+              cwd: rt.workspaceRoot,
+              timestamp: new Date().toISOString(),
+            }),
+            onTurn: ({ turn, usage, prefixHash, latencyMs }) => {
+              rt.store.append({ type: "turn_metrics", turn, latencyMs, usage, prefixHash });
+            },
+          });
+
+          // 若收尾瞬间队列又有新消息且未中止，在同一单活锁内继续顺序处理
+          if (!ac.signal.aborted && rt.steeringQueue.length > 0) {
+            currentPrompt = rt.steeringQueue.shift();
+            continue;
+          }
+
+          rt.store.append({
+            type: "run_completed",
+            stopReason: result.stopReason,
+            turns: result.turns,
+            usage: result.usage,
+            cacheHitRate: result.cacheHitRate,
+            prefixHash: result.prefixHash,
+          });
+          rt.status = "idle";
+          currentPrompt = undefined;
+        }
+      } catch (err) {
+        const message = (err as Error).message || "Unknown agentLoop error";
+        rt.lastError = message;
+        rt.status = "error";
+        rt.store.append({ type: "run_error", message });
+      } finally {
+        for (const entry of [...rt.pendingHitl.values()]) {
+          this.finalizePendingHitl(rt, entry, false, "Run ended while HITL approval was pending", false);
+        }
+        rt.abortController = null;
+        rt.activeRun = null;
+        if (rt.status === "running" || rt.status === "waiting_hitl") {
+          rt.status = "idle";
+        }
+      }
+    })();
+
+    rt.activeRun = runPromise;
+  }
+}
+
+export function createHarnessServer(opts: HarnessServerOptions): HarnessServer {
+  return new HarnessServer(opts);
+}

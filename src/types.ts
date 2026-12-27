@@ -45,16 +45,82 @@ export interface ProviderRequest { systemPrompt: string; messages: AgentMessage[
 export interface ProviderResponse { message: AgentMessage; usage: UsageStats; finishReason?: string }
 export interface LLMProvider { complete(req: ProviderRequest): Promise<ProviderResponse> }
 
-// 审计与回放并重的事件模型：message/compaction 负责状态重放，usage/prefix_drift/tool_intercepted/circuit_breaker 负责可观测与安全审计
+// 审计与回放并重的事件模型：message/compaction 负责状态重放，usage/prefix_drift/tool_intercepted/circuit_breaker/hitl_*/turn_metrics/run_* 负责可观测、SSE 流式回放与安全审计
+export type SessionStatus = "idle" | "running" | "waiting_hitl" | "error";
+
 export type SessionEventPayload =
+  | { type: "session_meta"; title?: string; workspaceRoot?: string; mode?: string }
   | { type: "message"; message: AgentMessage }
   | { type: "usage"; turn: number; usage: UsageStats; prefixHash: string }
   | { type: "compaction"; droppedCount: number; estimatedTokensBefore: number; summary: string; messages: AgentMessage[] }
   | { type: "prefix_drift"; turn: number; expectedHash: string; actualHash: string }
   | { type: "tool_intercepted"; toolCallId: string; toolName: string; reason: string }
-  | { type: "circuit_breaker"; turn: number; toolCallId: string; toolName: string; canonicalArgs: string; consecutiveFailures: number; reason: string };
+  | { type: "circuit_breaker"; turn: number; toolCallId: string; toolName: string; canonicalArgs: string; consecutiveFailures: number; reason: string }
+  | { type: "hitl_required"; approvalId: string; toolCallId: string; toolName: string; args: unknown; reason: string; timeoutMs: number; expiresAt: string }
+  | { type: "hitl_resolved"; approvalId: string; toolCallId: string; toolName: string; approved: boolean; reason: string; timedOut?: boolean }
+  | { type: "turn_metrics"; turn: number; latencyMs: number; usage: UsageStats; prefixHash: string }
+  | { type: "run_completed"; stopReason: LoopResult["stopReason"]; turns: number; usage: UsageStats; cacheHitRate: number; prefixHash: string }
+  | { type: "run_error"; message: string };
 
-export type SessionEvent = SessionEventPayload & { index: number; ts: string };
+export type SessionEvent = SessionEventPayload & { index: number; seq: number; ts: string };
+
+export interface SessionHitlRecord {
+  type: "hitl_required" | "hitl_resolved";
+  seq: number;
+  ts: string;
+  approvalId: string;
+  toolCallId: string;
+  toolName: string;
+  reason: string;
+  approved?: boolean;
+  timedOut?: boolean;
+  args?: unknown;
+}
+
+export interface SessionMetrics {
+  prefixHash: string | null;
+  baselinePrefixHash: string | null;
+  prefixDriftCount: number;
+  kvCacheHitRate: number;
+  turnLatenciesMs: number[];
+  p95LatencyMs: number;
+  p95TurnLatencyMs: number;
+  turnCount: number;
+  promptTokens: number;
+  cachedTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+  compactionCount: number;
+  circuitBreakerCount: number;
+  hitlEvents: SessionHitlRecord[];
+}
+
+export interface SessionSummary {
+  sessionId: string;
+  title: string;
+  workspaceRoot?: string;
+  status: SessionStatus;
+  createdAt: string;
+  updatedAt: string;
+  prefixHash: string | null;
+  prefixDriftCount: number;
+  kvCacheHitRate: number;
+  totalTokens: number;
+  promptTokens: number;
+  cachedTokens: number;
+  completionTokens: number;
+  estimatedCostUsd: number;
+  p95TurnLatencyMs: number;
+  p95LatencyMs: number;
+  turnCount: number;
+  compactionCount: number;
+  circuitBreakerCount: number;
+  pendingHitlCount: number;
+  lastSeq: number;
+  lastError?: string;
+}
+
 export type PreToolDecision = { allow: true } | { allow: false; reason: string };
 export type PreToolHook = (call: { id: string; name: string; args: unknown; tool: ToolDef; highRisk: boolean }, ctx: ToolContext) => Promise<PreToolDecision> | PreToolDecision;
 

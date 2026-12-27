@@ -33,7 +33,7 @@ export interface AgentLoopOptions {
   dequeueSteering?: () => string | undefined | Promise<string | undefined>;
   dequeueFollowUp?: () => string | undefined | Promise<string | undefined>;
   prefixDriftMode?: "error" | "warn";
-  onTurn?: (info: { turn: number; usage: UsageStats; prefixHash: string }) => void;
+  onTurn?: (info: { turn: number; usage: UsageStats; prefixHash: string; latencyMs: number }) => void;
 }
 
 // 单工具超时与父级取消联动：用 Node 20+ 原生 AbortSignal.any 合并父 signal 与局部超时 signal，避免手动 add/removeEventListener 泄漏，并在 finally 清理定时器
@@ -130,6 +130,7 @@ export async function agentLoop(opts: AgentLoopOptions): Promise<LoopResult> {
         if (opts.prefixDriftMode === "warn") console.warn(`[WARN] ${err.message}`); else throw err;
       }
 
+      const turnStartedAt = performance.now();
       // 仅在估算 Token 突破 75% 阈值时触发整块 Compaction（支持可插拔 6 要素 LLM 增量合并），并持久化 compaction 检查点供断点重放
       const comp = await transformContextAsync(messages, {
         systemPrompt: sysPrompt,
@@ -147,9 +148,10 @@ export async function agentLoop(opts: AgentLoopOptions): Promise<LoopResult> {
       let res;
       try { res = await opts.provider.complete({ systemPrompt: sysPrompt, messages, tools: wireTools, signal: opts.signal }); }
       catch (err) { if (opts.signal?.aborted) { stopReason = "aborted"; break outer; } throw err; }
+      const latencyMs = Math.max(0, Math.round(performance.now() - turnStartedAt));
       for (const k of Object.keys(usage) as (keyof UsageStats)[]) usage[k] += res.usage[k];
       opts.session?.append({ type: "usage", turn: turns, usage: res.usage, prefixHash: lastHash });
-      opts.onTurn?.({ turn: turns, usage: res.usage, prefixHash: lastHash });
+      opts.onTurn?.({ turn: turns, usage: res.usage, prefixHash: lastHash, latencyMs });
       pushMsg(res.message);
 
       const toolCalls = res.message.tool_calls;
