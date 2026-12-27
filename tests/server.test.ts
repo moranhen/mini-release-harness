@@ -4,7 +4,9 @@ import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, describe, it } from "node:test";
+import vm from "node:vm";
 import { z } from "zod";
+import { renderDashboardHtml } from "../src/dashboard.js";
 import { makeUsage, MockReplayProvider } from "../src/provider.js";
 import { createHarnessServer, type HarnessServer, type SessionDetailResponse } from "../src/server.js";
 import type { SessionEvent, SessionSummary, ToolDef } from "../src/types.js";
@@ -1232,6 +1234,155 @@ describe("server.ts — Native HTTP/SSE Multi-Session Server, Async HITL & Obser
       await delay(30);
       const healthAfterDrop = await fetch(`${url}/api/health`);
       assert.equal(healthAfterDrop.status, 200);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("serves Chinese bilingual cockpit with valid JS (vm.Script), legacy-session isolation, and XSS-safe Markdown rendering", async () => {
+    const workspace = path.join(tmpRoot, "ws-dash");
+    const sessionsDir = path.join(tmpRoot, "sessions-dash");
+    mkdirSync(workspace, { recursive: true });
+
+    const server = createHarnessServer({
+      port: 0,
+      workspaceRoot: workspace,
+      sessionsDir,
+      modeLabel: "mock",
+      provider: () => new MockReplayProvider([]),
+    });
+
+    try {
+      const { url } = await server.listen(0);
+      const res = await fetch(`${url}/`);
+      assert.equal(res.status, 200);
+      assert.match(res.headers.get("content-type") ?? "", /text\/html/);
+      const html = await res.text();
+
+      // Verify /api/health reports currentPrefixHash for legacy session separation
+      const health = (await (await fetch(`${url}/api/health`)).json()) as { ok: boolean; currentPrefixHash: string | null };
+      assert.equal(health.ok, true);
+      assert.match(health.currentPrefixHash ?? "", /^[0-9a-f]{64}$/);
+
+      // Verify Chinese bilingual cockpit labels, collapsed legacy <details>, 4 metric cards, SSE inspector, HITL & 3 one-click demos
+      const requiredLabels = [
+        "+ 新建演示会话",
+        "当前新会话",
+        "历史会话（旧前缀基线，仅供查看）",
+        "高危写操作拦截 — 已挂起等待人工审批",
+        "批准执行 (Approve)",
+        "拒绝 (Deny)",
+        "🚀 演示：发版评估 + 异步 HITL 审批",
+        "🔍 演示：只读 PR 风险评审",
+        "⚡ 演示：运行中插话 (Steering)",
+        "前缀守卫 (Prefix SHA-256)",
+        "KV-Cache 命中率",
+        "性能与成本 (Turn P95)",
+        "风控与上下文",
+        "工程可观测 &amp; SSE 实时流",
+        "模拟断线续传",
+      ];
+      for (const label of requiredLabels) {
+        assert.ok(html.includes(label), `Dashboard HTML missing expected UI label: ${label}`);
+      }
+      // Legacy <details> must NOT have the `open` attribute by default
+      assert.match(html, /<details class="legacy-details" id="legacySessionsDetails"[^>]*>/);
+      assert.doesNotMatch(html, /<details[^>]*id="legacySessionsDetails"[^>]*\bopen\b/);
+
+      // Extract inline <script> from served HTML and verify zero syntax errors via vm.Script
+      const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+      assert.ok(scriptMatch?.[1], "Dashboard HTML must include an inline <script> block");
+      const script = new vm.Script(scriptMatch[1], { filename: "dashboard-inline.js" });
+
+      // Execute extracted script in isolated sandbox with auto-init disabled to test the exact live Markdown renderer & legacy classifier
+      const mockWindow: Record<string, unknown> = { __DASHBOARD_NO_AUTO_INIT__: true };
+      const sandbox = vm.createContext({
+        window: mockWindow,
+        document: { getElementById: () => null, querySelectorAll: () => [] },
+        console,
+      });
+      script.runInContext(sandbox);
+
+      const hooks = mockWindow.__harnessDashboard as {
+        renderSafeMarkdown: (md: string) => string;
+        isLegacySession: (s: Record<string, unknown>) => boolean;
+        setCurrentPrefixHash: (h: string | null) => void;
+      };
+      assert.equal(typeof hooks?.renderSafeMarkdown, "function");
+      assert.equal(typeof hooks?.isLegacySession, "function");
+
+      // 1. XSS defense tests: <script>, <img onerror>, javascript: / data: links, attribute breakouts
+      const xssInput = [
+        "<script>alert(1)</script>",
+        "<img src=x onerror=alert(1)>",
+        "[click](javascript:alert(1))",
+        "[upper](JAVASCRIPT:alert(2))",
+        "[data](data:text/html,<script>alert(3)</script>)",
+        '[quote](https://example.com/"onclick="alert(4))',
+      ].join("\n\n");
+      const xssHtml = hooks.renderSafeMarkdown(xssInput);
+      assert.equal(xssHtml.includes("<script>"), false, "Raw <script> tag must be escaped");
+      assert.equal(xssHtml.includes("<img"), false, "Raw <img> tag must be escaped");
+      assert.equal(/href\s*=\s*["']?\s*javascript:/i.test(xssHtml), false, "javascript: href must be blocked");
+      assert.equal(/href\s*=\s*["']?\s*data:/i.test(xssHtml), false, "data: href must be blocked");
+      assert.equal(/\sonerror\s*=/.test(xssHtml.replace(/&lt;img[^&]*&gt;/g, "")), false, "No executable onerror attribute");
+      assert.ok(xssHtml.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
+      assert.ok(xssHtml.includes("&lt;img src=x onerror=alert(1)&gt;"));
+      assert.ok(xssHtml.includes("md-blocked-link"));
+      assert.ok(xssHtml.includes("&quot;onclick=&quot;"), "Quotes inside URLs must stay HTML-escaped");
+
+      // 2. Valid Markdown rendering tests: headings, bold, italic, snake_case preservation, inline/fenced code, lists, blockquote, tables, safe links
+      const mdInput = [
+        "# 一级标题",
+        "## 二级标题",
+        "### 三级标题",
+        "",
+        "支持 **粗体文本**、*斜体文本*、`collect_release_context` 与裸标识符 publish_release_draft，以及 [安全文档](https://example.com/docs?a=1&b=2)。",
+        "",
+        "> 引用提示：静态前缀不可变。",
+        "",
+        "- 无序项 A",
+        "- 无序项 B",
+        "",
+        "1. 有序项 1",
+        "2. 有序项 2",
+        "",
+        "| 模块 | 状态 |",
+        "| --- | --- |",
+        "| `server.ts` | **通过** |",
+        "",
+        "```ts",
+        "const html = \"<b>escaped inside code</b>\";",
+        "```",
+      ].join("\n");
+      const mdHtml = hooks.renderSafeMarkdown(mdInput);
+      assert.ok(mdHtml.includes('<h1 class="md-h1">一级标题</h1>'));
+      assert.ok(mdHtml.includes('<h2 class="md-h2">二级标题</h2>'));
+      assert.ok(mdHtml.includes('<h3 class="md-h3">三级标题</h3>'));
+      assert.ok(mdHtml.includes("<strong>粗体文本</strong>"));
+      assert.ok(mdHtml.includes("<em>斜体文本</em>"));
+      assert.ok(mdHtml.includes("publish_release_draft"), "Snake_case identifiers must not be mangled into <em>");
+      assert.equal(mdHtml.includes("publish<em>release</em>draft"), false);
+      assert.ok(mdHtml.includes('<code class="md-inline-code">collect_release_context</code>'));
+      assert.ok(mdHtml.includes('<a href="https://example.com/docs?a=1&amp;b=2" target="_blank" rel="noopener noreferrer">安全文档</a>'));
+      assert.ok(mdHtml.includes('<blockquote class="md-quote">'));
+      assert.ok(mdHtml.includes('<ul class="md-list"><li>无序项 A</li><li>无序项 B</li></ul>'));
+      assert.ok(mdHtml.includes('<ol class="md-list"><li>有序项 1</li><li>有序项 2</li></ol>'));
+      assert.ok(mdHtml.includes('<table class="md-table">'));
+      assert.ok(mdHtml.includes("<th>模块</th><th>状态</th>"));
+      assert.ok(mdHtml.includes('<pre class="md-code-block"><code data-lang="ts">'));
+      assert.ok(mdHtml.includes("&lt;b&gt;escaped inside code&lt;/b&gt;"));
+
+      // 3. Legacy session classification cleanly isolates stale / drifted / old CLI sessions
+      hooks.setCurrentPrefixHash("aaaa1111");
+      assert.equal(hooks.isLegacySession({ sessionId: "smoke-mcp-live", status: "idle", prefixHash: "bbbb2222", prefixDriftCount: 0 }), true);
+      assert.equal(hooks.isLegacySession({ sessionId: "sess_drifted", workspaceRoot: "/ws", status: "idle", prefixHash: "aaaa1111", prefixDriftCount: 1 }), true);
+      assert.equal(hooks.isLegacySession({ sessionId: "sess_fresh", workspaceRoot: "/ws", status: "idle", prefixHash: null, prefixDriftCount: 0 }), false);
+      assert.equal(hooks.isLegacySession({ sessionId: "sess_current", workspaceRoot: "/ws", status: "idle", prefixHash: "aaaa1111", prefixDriftCount: 0 }), false);
+
+      // Direct renderDashboardHtml call escapes modeLabel cleanly
+      const escapedModeHtml = renderDashboardHtml({ modeLabel: '<script>x</script>' });
+      assert.equal(escapedModeHtml.includes('<span class="pill pill-sky" id="modeBadge"><script>'), false);
     } finally {
       await server.close();
     }

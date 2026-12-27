@@ -11,7 +11,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { z } from "zod";
-import type { CompactionSummarizer } from "./context.js";
+import { canonicalizeTools, computePrefixHash, type CompactionSummarizer } from "./context.js";
 import { renderDashboardHtml } from "./dashboard.js";
 import { composeSystemPromptWithMemory, loadFrozenMemorySnapshot } from "./dream.js";
 import { agentLoop } from "./loop.js";
@@ -277,7 +277,13 @@ export function createInteractiveMockProvider(opts: { delayMs?: number } = {}): 
 
   return ({ prompt }) => {
     const lower = prompt.toLowerCase();
-    const isPrOnly = /\b(pr|pull request|review)\b/.test(lower) && !/\b(release|warroom|publish|draft)\b/.test(lower);
+    const isPrOnly = (/\b(pr|pull request|review)\b/.test(lower) || /评审/.test(prompt))
+      && !/\b(release|warroom|publish|draft)\b/.test(lower)
+      && !/发版|草稿/.test(prompt);
+    const hasSteeringInReq = (messages: Array<{ role: string; content: string | null }>) =>
+      messages.some((m) => m.role === "tool" && (m.content ?? "").includes("Skipped due to user steering"))
+      || messages.filter((m) => m.role === "user").length >= 2;
+
     if (isPrOnly) {
       return new MockReplayProvider([
         async (req) => {
@@ -296,12 +302,45 @@ export function createInteractiveMockProvider(opts: { delayMs?: number } = {}): 
         },
         async (req) => {
           await pause(req.signal);
+          if (hasSteeringInReq(req.messages)) {
+            const latestUser = [...req.messages].reverse().find((m) => m.role === "user")?.content ?? "";
+            const cleanSteer = latestUser.replace(/<runtime_metadata>[\s\S]*?<\/runtime_metadata>/g, "").trim();
+            return {
+              message: {
+                role: "assistant",
+                content: [
+                  "## ⚡ 已响应运行中插话 (Steering) — 精简风险结论",
+                  `> 收到中途插话指令：**${cleanSteer.slice(0, 120)}**，已跳过剩余工具并补齐合成 \`tool_result\`，保持消息时序合法。`,
+                  "",
+                  "| 风险项 | 等级 | 说明 |",
+                  "| --- | --- | --- |",
+                  "| 未完成工具跳过 | 低 | `collect_release_context` 已标记 `Skipped due to user steering`，无孤儿调用 |",
+                  "| 前缀缓存复用 | 优 | 动态元数据仅追加至 `user` 尾部，`Prefix SHA-256` 零漂移 |",
+                  "",
+                  "- **待确认**：如需完整代码审计，请发起新的只读 PR 评审任务。",
+                ].join("\n"),
+              },
+              usage: makeUsage({ promptTokens: 1480, completionTokens: 96, cachedTokens: 1120 }),
+            };
+          }
           return {
             message: {
               role: "assistant",
-              content: "## PR Review Summary (Demo Mock)\n- Loaded cold SOP `skills/pr-review.md` and ran parallel `collect_release_context`.\n- Zero KV-cache prefix drift across turns; runtime metadata isolated to user tail.\n- 待确认: 请在合并前确认完整回归测试与变更负责人签收。",
+              content: [
+                "## 🔍 只读 PR 风险评审报告 (Demo Mock)",
+                "",
+                "已按需加载冷层规范 `skills/pr-review.md` 并并行执行 `collect_release_context`（全程零写操作）：",
+                "",
+                "| 检查维度 | 状态 | 工程说明 |",
+                "| --- | --- | --- |",
+                "| KV-Cache 前缀稳定性 | ✅ 通过 | `Prefix SHA-256` 零漂移，动态上下文仅置于 `user` 尾部 |",
+                "| 工具安全与只读边界 | ✅ 通过 | 未触发高危写操作 `publish_release_draft` |",
+                "| 证据与回归校验 | ⚠️ 待确认 | 请在合并前确认完整单测与负责人签收 |",
+                "",
+                "- **建议**：可点击右侧「模拟断线续传」按钮验证 SSE `Last-Event-ID` 无损补发。",
+              ].join("\n"),
             },
-            usage: makeUsage({ promptTokens: 1620, completionTokens: 82, cachedTokens: 1180 }),
+            usage: makeUsage({ promptTokens: 1620, completionTokens: 110, cachedTokens: 1180 }),
           };
         },
       ]);
@@ -324,6 +363,19 @@ export function createInteractiveMockProvider(opts: { delayMs?: number } = {}): 
       },
       async (req) => {
         await pause(req.signal);
+        if (hasSteeringInReq(req.messages)) {
+          return {
+            message: {
+              role: "assistant",
+              content: [
+                "## ⚡ 已响应运行中插话 (Steering) — 提前收敛发版风险",
+                "- 已跳过未执行的工具并安全写入 `Skipped due to user steering` 合成回执。",
+                "- **核心风险 Top 2**：1) 需核对高危写操作审批记录；2) 需补齐线上压测与回滚演练签收（**待确认**）。",
+              ].join("\n"),
+            },
+            usage: makeUsage({ promptTokens: 1420, completionTokens: 78, cachedTokens: 1060 }),
+          };
+        }
         return {
           message: {
             role: "assistant",
@@ -346,12 +398,25 @@ export function createInteractiveMockProvider(opts: { delayMs?: number } = {}): 
       async (req) => {
         await pause(req.signal);
         const toolOut = [...req.messages].reverse().find((m) => m.role === "tool")?.content ?? "";
+        const approved = !toolOut.includes("blocked by PreToolHook");
         return {
           message: {
             role: "assistant",
-            content: `## Release Warroom Report (Demo Mock)\n- Cold SOP: \`skills/release-warroom.md\`\n- Parallel context collected via \`collect_release_context\`\n- Async HITL Gate outcome: ${toolOut}\n- 待确认: 线上压测与回滚演练记录需人工最终签收。`,
+            content: [
+              "## 🚀 发版评估与 HITL 审批报告 (Demo Mock)",
+              "",
+              "- **冷层规范**：已按需读取 `skills/release-warroom.md`",
+              "- **并行上下文采集**：已通过 `collect_release_context` 拉取 Git 提交与变更记录",
+              `- **异步 HITL 审批结果**：${approved ? "✅ 已批准执行" : "⛔ 已拒绝 / 拦截"} — \`${toolOut}\``,
+              "",
+              "| 治理检查项 | 结论 | 备注 |",
+              "| --- | --- | --- |",
+              `| 高危草稿写入门禁 | ${approved ? "✅ 人工批准" : "🛡️ 拦截生效"} | \`publish_release_draft\` 受 Async HITL Fail-Closed 保护 |`,
+              "| 前缀缓存命中 | ✅ 零漂移 | 固定 4 热层工具 + Turn-0 冻结 `AGENTS.md` |",
+              "| 线上压测与回滚演练 | ⚠️ 待确认 | 需发布负责人最终签收 |",
+            ].join("\n"),
           },
-          usage: makeUsage({ promptTokens: 1710, completionTokens: 84, cachedTokens: 1560 }),
+          usage: makeUsage({ promptTokens: 1710, completionTokens: 118, cachedTokens: 1560 }),
         };
       },
     ]);
@@ -461,6 +526,16 @@ export class HarnessServer {
       : composeSystemPromptWithAgentsGuide(base, loadWorkspaceAgentsGuide(workspaceRoot));
     const snapshot = this.opts.memoryDir ? loadFrozenMemorySnapshot(this.opts.memoryDir) : undefined;
     return composeSystemPromptWithMemory(withAgents, snapshot);
+  }
+
+  private getCurrentPrefixHash(): string | null {
+    try {
+      const sysPrompt = this.buildFrozenSystemPrompt(this.workspaceRoot);
+      const wireTools = canonicalizeTools(this.resolveTools());
+      return computePrefixHash(sysPrompt, wireTools);
+    } catch {
+      return null;
+    }
   }
 
   private getRuntimeOverride = (sessionId: string): { status?: SessionStatus; pendingHitlCount?: number; lastError?: string } | undefined => {
@@ -582,7 +657,13 @@ export class HarnessServer {
 
       case "health": {
         if (method !== "GET") { sendJson(res, 405, { error: "Method not allowed" }); return; }
-        sendJson(res, 200, { ok: true, mode: this.opts.modeLabel ?? "live", sessionsDir: this.sessionsDir, workspaceRoot: this.workspaceRoot });
+        sendJson(res, 200, {
+          ok: true,
+          mode: this.opts.modeLabel ?? "live",
+          sessionsDir: this.sessionsDir,
+          workspaceRoot: this.workspaceRoot,
+          currentPrefixHash: this.getCurrentPrefixHash(),
+        });
         return;
       }
 

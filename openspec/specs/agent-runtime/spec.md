@@ -90,11 +90,27 @@ The runtime SHALL strictly separate `staticSystemPrompt` from dynamic runtime me
 
 ---
 
-### Requirement: Append-Only Session Persistence and Checkpoint Resume
-`SessionStore` SHALL persist all runtime events append-only to `sessions/<id>.jsonl` and support index-based slicing and cross-restart state restoration.
+### Requirement: Tool `(toolName, canonicalArgs)` Circuit Breaker
+`agentLoop()` SHALL track consecutive failures per `(toolName, canonicalArgs)` pair and halt execution when identical failures reach `maxConsecutiveToolFailures` (default `3`; disabled when `<= 0`).
 
-#### Scenario: Slicing events and resuming from disk
+#### Scenario: Canonical argument normalization and 3-consecutive-failure trip
+- **WHEN** the same tool fails `3` consecutive times with semantically identical JSON arguments (even with reordered object keys or whitespace) via runtime error, timeout, JSON/Zod validation failure, unknown tool, or `PreToolHook` denial
+- **THEN** `canonicalizeToolArgs()` SHALL normalize valid JSON with recursive key sorting (falling back to trimmed raw text for malformed JSON)
+- **AND** `agentLoop()` SHALL skip any remaining sibling `tool_calls` in that batch with synthetic `"Skipped due to circuit breaker"` `tool_result`s
+- **AND** SHALL append a `circuit_breaker` audit event (`turn`, `toolCallId`, `toolName`, `canonicalArgs`, `consecutiveFailures`, `reason`) to `SessionStore`
+- **AND** SHALL append a synthetic structured `[Circuit Breaker]` `assistant` message and return `stopReason: "circuit_breaker"`.
+
+#### Scenario: Failure streak reset on success, varied calls, steering, or followUp
+- **WHEN** a tool succeeds, a failure occurs on a different `(toolName, canonicalArgs)` key, non-empty mid-run user steering is injected, or the outer loop transitions to a `followUp` task
+- **THEN** `agentLoop()` SHALL reset the consecutive failure streak (`lastFailureKey = null`, `consecutiveFailures = 0`) so prior failures MUST NOT falsely trip a new task.
+
+---
+
+### Requirement: Append-Only Session Persistence, Real-Time Subscription, and Checkpoint Resume
+`SessionStore` SHALL persist all runtime events append-only to `sessions/<id>.jsonl` with 0-based `index` and 1-based monotonic `seq` numbers, enforce strict ID validation (`^[a-zA-Z0-9_-]{1,64}$`) when `strictId: true`, support real-time `subscribe()` fanout and `getEventsAfter(afterSeq)` replay for SSE `Last-Event-ID`, aggregate observability metrics (`getMetrics()`, `getSummary()`, `listSessions()`), and support cross-restart state restoration.
+
+#### Scenario: Slicing events, incremental SSE replay, and resuming from disk
 - **WHEN** a new `SessionStore` instance opens an existing `sessions/<id>.jsonl`
-- **THEN** `getEvents(fromIndex, toIndex)` SHALL return the requested event slice
+- **THEN** `getEvents(fromIndex, toIndex)` SHALL return the requested index slice and `getEventsAfter(afterSeq)` SHALL return all persisted events with `seq > afterSeq`
 - **AND** `loadMessages()` SHALL reconstruct the latest message buffer (honoring `compaction` checkpoints)
-- **AND** `getBaselinePrefixHash()` SHALL recover Turn 1's `prefixHash` while continuing sequential event indexing on subsequent appends.
+- **AND** `getBaselinePrefixHash()` SHALL recover Turn 1's `prefixHash` while continuing sequential `index` and `seq` numbering on subsequent appends.

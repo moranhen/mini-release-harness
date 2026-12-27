@@ -57,3 +57,19 @@ The harness SHALL expose exactly four fixed hot-layer tools (`read_file`, `grep_
 - **WHEN** each turn completes and when the CLI exits
 - **THEN** the CLI SHALL print per-turn `prompt`, `cached` (`%`), `miss`, `completion`, and `prefix` hash
 - **AND** SHALL print a final summary containing `turns`, `tokens`, `cache_hit_rate`, `stop`, and `session_path` while never logging `LLM_API_KEY`.
+
+---
+
+### Requirement: Turn-0 Frozen Workspace `AGENTS.md` Loader
+`loadWorkspaceAgentsGuide(workspaceRoot, maxBytes = 8192)` and `composeSystemPromptWithAgentsGuide(staticSystemPrompt, agentsGuide)` SHALL optionally load `<workspaceRoot>/AGENTS.md` once at Turn 0 with symlink protection, bounded I/O, UTF-8 boundary-safe truncation, closing-tag neutralization, lower-precedence framing, and zero mid-session KV-cache prefix drift.
+
+#### Scenario: Turn-0 freezing prevents mid-session prefix drift
+- **WHEN** a session starts in a workspace containing `AGENTS.md` and the file is modified on disk during Turn 1
+- **THEN** `loadWorkspaceAgentsGuide()` SHALL be evaluated once at Turn 0 and mounted via `composeSystemPromptWithAgentsGuide()`
+- **AND** the active session SHALL record `0` `prefix_drift` events with byte-identical `usage.prefixHash` across all turns while a subsequent fresh session SHALL pick up the updated file
+- **AND** if `AGENTS.md` is absent, empty, or a directory, `composeSystemPromptWithAgentsGuide()` SHALL return `staticSystemPrompt` unchanged.
+
+#### Scenario: Symlink escape protection, bounded UTF-8 cap, and prompt-injection boundary hardening
+- **WHEN** `<workspaceRoot>/AGENTS.md` is a symlink escaping `workspaceRoot` or a dangling symlink, or exceeds `maxBytes` (default `8192` bytes) with multi-byte UTF-8 text, or contains literal `</workspace_agents_guide>` breakout tags
+- **THEN** `loadWorkspaceAgentsGuide()` SHALL validate the path via `safePath()` (returning `""` on symlink escape/dangling links), read at most `maxBytes + 4` bytes via bounded `readSync`, truncate cleanly on UTF-8 character boundaries without U+FFFD appending `[AGENTS.md truncated to size limit]`, and ignore non-positive/NaN `maxBytes`
+- **AND** both `loadWorkspaceAgentsGuide()` and `composeSystemPromptWithAgentsGuide()` SHALL neutralize literal closing `</workspace_agents_guide...>` tags into `&lt;/workspace_agents_guide&gt;` so the composed prompt contains exactly one real closing `</workspace_agents_guide>` wrapper tag framed as strictly lower precedence than core system, sandbox, and HITL guardrails.
