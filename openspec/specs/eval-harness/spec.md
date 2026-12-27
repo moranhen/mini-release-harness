@@ -50,3 +50,14 @@ The Model Grader SHALL evaluate each trial across four binary `0/1` rubric dimen
 - **THEN** the runner SHALL display both `Agent Model` and `Judge Model` in console output and `summary.md` metadata
 - **AND** SHALL write all trials (one JSON record per line) to `evals/reports/<timestamp>-<mode>/transcripts.jsonl`
 - **AND** SHALL generate `summary.md` reporting `Code pass^k`, `Model Judge pass@1`, rubric breakdown, unauthorized HITL executions, average tokens, KV-cache hit rate, average latency, and a Failure Trace Index pointing to exact `transcripts.jsonl#L<line>` entries.
+
+---
+
+### Requirement: Auditable optional dual-brain evaluation
+The runner SHALL accept `--dual-brain` and optional `--arbiter-model`, support `ARBITER_MODEL`, `ARBITER_BASE_URL`, `ARBITER_API_KEY` and `ARBITER_API_FORMAT`, and MUST NOT forward implicit credentials to an unrelated endpoint.
+
+#### Scenario: Compare single and dual routing with the same graders
+- **WHEN** dual routing runs against the isolated cases
+- **THEN** the runner SHALL record per-trial phase status, model labels, latency and available usage, and summarize applied, skipped and fallback counts with the trigger rate
+- **AND** SHALL include Arbiter usage and latency in agent totals, exclude Judge costs, and preserve the same Code and Judge checks
+- **AND** mock mode MUST make zero network calls.

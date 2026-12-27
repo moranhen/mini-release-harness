@@ -79,6 +79,7 @@ function toWire(m: AgentMessage): Record<string, unknown> {
 }
 
 export class OpenAICompatibleProvider implements LLMProvider {
+  get model(): string { return this.cfg.model; }
   private readonly url: string;
   private readonly fetchImpl: typeof fetch;
   constructor(private readonly cfg: OpenAIProviderConfig) {
@@ -146,6 +147,7 @@ function stripLookaroundPattern(v: unknown): unknown {
 
 // OpenAI Responses API 适配器（/v1/responses）：兼容 GPT-6 / 推理系列满血工具调用，仅做薄协议映射，不入侵 loop/context/tools
 export class OpenAIResponsesProvider implements LLMProvider {
+  get model(): string { return this.cfg.model; }
   private readonly url: string;
   private readonly fetchImpl: typeof fetch;
   constructor(private readonly cfg: OpenAIProviderConfig) {

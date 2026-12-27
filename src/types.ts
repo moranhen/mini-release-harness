@@ -43,7 +43,18 @@ export interface ToolDef<T = any> {
 export interface UsageStats { promptTokens: number; completionTokens: number; totalTokens: number; cachedTokens: number; cacheMissTokens: number }
 export interface ProviderRequest { systemPrompt: string; messages: AgentMessage[]; tools: WireToolDef[]; signal?: AbortSignal }
 export interface ProviderResponse { message: AgentMessage; usage: UsageStats; finishReason?: string }
-export interface LLMProvider { complete(req: ProviderRequest): Promise<ProviderResponse> }
+export interface LLMProvider { readonly model?: string; complete(req: ProviderRequest): Promise<ProviderResponse> }
+
+export interface PreemptiveCompactionConfig { enabled?: boolean; prewarmRatio?: number; compactRatio?: number }
+export interface ArbiterConfig { provider: LLMProvider; model?: string; timeoutMs?: number }
+export interface PhaseRoute {
+  type: "phase_route";
+  probeModel: string;
+  arbiterModel: string;
+  status: "applied" | "skipped_no_evidence" | "fallback";
+  arbiterLatencyMs: number;
+  arbiterUsage?: UsageStats;
+}
 
 // 审计与回放并重的事件模型：message/compaction 负责状态重放，usage/prefix_drift/tool_intercepted/circuit_breaker/hitl_*/turn_metrics/run_* 负责可观测、SSE 流式回放与安全审计
 export type SessionStatus = "idle" | "running" | "waiting_hitl" | "error";
@@ -52,7 +63,8 @@ export type SessionEventPayload =
   | { type: "session_meta"; title?: string; workspaceRoot?: string; mode?: string }
   | { type: "message"; message: AgentMessage }
   | { type: "usage"; turn: number; usage: UsageStats; prefixHash: string }
-  | { type: "compaction"; droppedCount: number; estimatedTokensBefore: number; summary: string; messages: AgentMessage[] }
+  | { type: "compaction"; droppedCount: number; estimatedTokensBefore: number; summary: string; messages: AgentMessage[]; mode?: "preemptive-swap" | "standard"; waitMs?: number }
+  | PhaseRoute
   | { type: "prefix_drift"; turn: number; expectedHash: string; actualHash: string }
   | { type: "tool_intercepted"; toolCallId: string; toolName: string; reason: string }
   | { type: "circuit_breaker"; turn: number; toolCallId: string; toolName: string; canonicalArgs: string; consecutiveFailures: number; reason: string }
@@ -125,6 +137,7 @@ export type PreToolDecision = { allow: true } | { allow: false; reason: string }
 export type PreToolHook = (call: { id: string; name: string; args: unknown; tool: ToolDef; highRisk: boolean }, ctx: ToolContext) => Promise<PreToolDecision> | PreToolDecision;
 
 export interface LoopResult {
+  phaseRoute?: PhaseRoute;
   finalText: string;
   messages: AgentMessage[];
   turns: number;

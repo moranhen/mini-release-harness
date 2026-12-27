@@ -74,6 +74,14 @@ export function computeSessionMetrics(events: SessionEvent[]): SessionMetrics {
         prefixHash = ev.prefixHash;
         turnLatenciesMs.push(ev.latencyMs);
         break;
+      case "phase_route":
+        if (ev.arbiterUsage) {
+          promptTokens += ev.arbiterUsage.promptTokens;
+          cachedTokens += ev.arbiterUsage.cachedTokens;
+          completionTokens += ev.arbiterUsage.completionTokens;
+          totalTokens += ev.arbiterUsage.totalTokens;
+        }
+        break;
       case "prefix_drift":
         prefixDriftCount++;
         prefixHash = ev.actualHash;

@@ -4,9 +4,10 @@
  * - 核心不变量 1：内循环（LLM↔Tool）处理单次目标直至无 tool_calls，外循环（followUp）在单轮收口后承接追加任务，共享 maxTurns 熔断。
  * - 核心不变量 2：任何工具报错/超时/HITL 拒绝均封装为 tool_result 回灌给模型自纠而不崩进程；steering 跳过工具时必须补齐 synthetic tool_result。
  */
-import { buildUserMessageWithMetadata, canonicalizeTools, computePrefixHash, PrefixDriftError, sortKeysDeep, transformContextAsync, truncateAndOffload, type CompactionSummarizer } from "./context.js";
+import { GroundingEvidence } from "./arbiter.js";
+import { buildUserMessageWithMetadata, canonicalizeTools, computePrefixHash, PrefixDriftError, PreemptiveCompaction, sortKeysDeep, transformContextAsync, truncateAndOffload, type CompactionSummarizer } from "./context.js";
 import type { SessionStore } from "./session.js";
-import type { AgentMessage, LLMProvider, LoopResult, PreToolHook, ToolCall, ToolContext, ToolDef, UsageStats } from "./types.js";
+import type { AgentMessage, ArbiterConfig, LLMProvider, LoopResult, PhaseRoute, PreemptiveCompactionConfig, PreToolHook, ToolCall, ToolContext, ToolDef, UsageStats } from "./types.js";
 
 export interface AgentLoopOptions {
   provider: LLMProvider;
@@ -25,6 +26,8 @@ export interface AgentLoopOptions {
   keepRecentMessages?: number;
   // 可选异步增量压缩器（如 createLlmIterativeCompactor）；未注入时自动走零成本确定性压缩
   compactor?: CompactionSummarizer;
+  preemptiveCompaction?: PreemptiveCompactionConfig;
+  arbiter?: ArbiterConfig;
   offloadMaxBytes?: number;
   offloadDir?: string;
   cwd?: string;
@@ -51,6 +54,7 @@ async function runWithTimeout<T>(fn: (s: AbortSignal) => Promise<T> | T, ms: num
 
 interface ToolExecutionResult {
   ok: boolean;
+  highRisk?: boolean;
   output: string;
   errorReason?: string;
 }
@@ -64,7 +68,7 @@ export function canonicalizeToolArgs(rawArgs: string): string {
 }
 
 // 单次工具执行沙箱：所有预期内失败（未知工具、JSON/Zod 校验失败、HITL 拒绝、执行抛错、超时）一律转为字符串回灌为 tool_result，让模型自我修复而不崩溃整条会话
-async function runTool(call: ToolCall, toolMap: Map<string, ToolDef>, ctx: ToolContext, timeoutMs: number, hook?: PreToolHook, session?: SessionStore): Promise<ToolExecutionResult> {
+async function runTool(call: ToolCall, toolMap: Map<string, ToolDef>, ctx: ToolContext, timeoutMs: number, hook?: PreToolHook, session?: SessionStore, collectEvidence = false): Promise<ToolExecutionResult> {
   const tool = toolMap.get(call.name);
   if (!tool) {
     const output = `Error: Unknown tool "${call.name}".`;
@@ -82,8 +86,8 @@ async function runTool(call: ToolCall, toolMap: Map<string, ToolDef>, ctx: ToolC
     return { ok: false, output, errorReason: output };
   }
   // PreToolHook 安全门禁：在参数通过 Zod 校验后、真正执行副作用前计算静态+动态风险标记并拦截高危工具，被拒时写入 tool_intercepted 审计事件并回灌原因
+  const highRisk = Boolean((hook || collectEvidence) && (tool.highRisk || tool.isHighRisk?.(parsed.data)));
   if (hook) {
-    const highRisk = Boolean(tool.highRisk || tool.isHighRisk?.(parsed.data));
     const decision = await hook({ id: call.id, name: call.name, args: parsed.data, tool, highRisk }, ctx);
     if (!decision.allow) {
       session?.append({ type: "tool_intercepted", toolCallId: call.id, toolName: call.name, reason: decision.reason });
@@ -93,7 +97,7 @@ async function runTool(call: ToolCall, toolMap: Map<string, ToolDef>, ctx: ToolC
   }
   try {
     const output = await runWithTimeout((s) => tool.execute(parsed.data, { ...ctx, signal: s }), timeoutMs, ctx.signal);
-    return { ok: true, output };
+    return { ok: true, output, highRisk };
   } catch (err) {
     const output = `Error: Tool "${call.name}" failed: ${(err as Error).message}`;
     return { ok: false, output, errorReason: output };
@@ -102,12 +106,20 @@ async function runTool(call: ToolCall, toolMap: Map<string, ToolDef>, ctx: ToolC
 
 // 双层 agentLoop：外层承接 followUp 队列实现多阶段续聊，内层驱动 LLM<->Tool 推理直至模型产出最终文本或触发熔断
 export async function agentLoop(opts: AgentLoopOptions): Promise<LoopResult> {
+  const scheduler = opts.preemptiveCompaction?.enabled ? new PreemptiveCompaction(opts.preemptiveCompaction) : undefined;
+  try { return await runLoop(opts, scheduler); }
+  finally { scheduler?.dispose(); }
+}
+
+async function runLoop(opts: AgentLoopOptions, scheduler?: PreemptiveCompaction): Promise<LoopResult> {
   const maxTurns = opts.maxTurns ?? 12, maxConsecutiveToolFailures = opts.maxConsecutiveToolFailures ?? 3, toolTimeoutMs = opts.toolTimeoutMs ?? 30_000, cwd = opts.cwd ?? process.cwd(), sessionId = opts.session?.id ?? "ephemeral";
   const getMeta = () => (typeof opts.runtimeMetadata === "function" ? opts.runtimeMetadata() : opts.runtimeMetadata);
   const getSys = () => (typeof opts.staticSystemPrompt === "function" ? opts.staticSystemPrompt() : opts.staticSystemPrompt);
   let messages: AgentMessage[] = opts.session ? opts.session.loadMessages() : [...(opts.messages ?? [])];
   const pushMsg = (message: AgentMessage) => { messages.push(message); opts.session?.append({ type: "message", message }); };
   if (opts.initialPrompt !== undefined) pushMsg(buildUserMessageWithMetadata(opts.initialPrompt, getMeta()));
+  let evidence = opts.arbiter ? new GroundingEvidence(opts.initialPrompt ?? [...messages].reverse().find(m => m.role === "user" && !m.synthetic)?.content ?? "") : undefined;
+  let phaseRoute: PhaseRoute | undefined;
 
   // 若从已有会话恢复，沿用首轮记录的 baselineHash，跨重启依然能捕获前缀漂移
   let baselineHash = opts.session?.getBaselinePrefixHash(), lastHash = baselineHash ?? "", turns = 0;
@@ -132,17 +144,20 @@ export async function agentLoop(opts: AgentLoopOptions): Promise<LoopResult> {
 
       const turnStartedAt = performance.now();
       // 仅在估算 Token 突破 75% 阈值时触发整块 Compaction（支持可插拔 6 要素 LLM 增量合并），并持久化 compaction 检查点供断点重放
-      const comp = await transformContextAsync(messages, {
+      const contextOptions = {
         systemPrompt: sysPrompt,
         contextWindowTokens: opts.contextWindowTokens,
         compactThreshold: opts.compactThreshold,
         keepRecentMessages: opts.keepRecentMessages,
         compactor: opts.compactor,
         signal: opts.signal,
-      });
+      };
+      const comp = scheduler ? await scheduler.beforeCall(messages, contextOptions) : await transformContextAsync(messages, contextOptions);
+      if (scheduler && opts.signal?.aborted) { stopReason = "aborted"; break outer; }
       if (comp.compacted) {
         messages = comp.messages;
-        opts.session?.append({ type: "compaction", droppedCount: comp.droppedCount, estimatedTokensBefore: comp.estimatedTokensBefore, summary: comp.summary, messages });
+        const { compacted, ...checkpoint } = comp;
+        opts.session?.append({ type: "compaction", ...checkpoint });
       }
 
       let res;
@@ -152,10 +167,21 @@ export async function agentLoop(opts: AgentLoopOptions): Promise<LoopResult> {
       for (const k of Object.keys(usage) as (keyof UsageStats)[]) usage[k] += res.usage[k];
       opts.session?.append({ type: "usage", turn: turns, usage: res.usage, prefixHash: lastHash });
       opts.onTurn?.({ turn: turns, usage: res.usage, prefixHash: lastHash, latencyMs });
-      pushMsg(res.message);
-
       const toolCalls = res.message.tool_calls;
-      if (!toolCalls?.length) break;
+      if (!toolCalls?.length) {
+        if (opts.arbiter && evidence && !opts.signal?.aborted) {
+          const verified = await evidence.verify(opts.arbiter, opts.provider.model ?? "probe", res.message, opts.signal);
+          phaseRoute = verified.route;
+          if (phaseRoute.arbiterUsage) {
+            for (const k of Object.keys(usage) as (keyof UsageStats)[]) usage[k] += phaseRoute.arbiterUsage[k];
+          }
+          opts.session?.append(phaseRoute);
+          pushMsg(verified.message);
+          if (opts.signal?.aborted) { stopReason = "aborted"; break outer; }
+        } else pushMsg(res.message);
+        break;
+      }
+      pushMsg(res.message);
 
       // 顺序执行多 tool_calls，并在每个工具完成后检查熔断器与 steering 插话队列
       let steering = "";
@@ -165,11 +191,12 @@ export async function agentLoop(opts: AgentLoopOptions): Promise<LoopResult> {
         // 关键防坑：一旦用户插话（steering），必须跳过后续工具但仍为每个被跳过的 tool_call 补写 synthetic tool_result；否则下轮请求因存在孤儿 tool_call 直接触发 OpenAI/DeepSeek/Anthropic HTTP 400
         if (steering) { pushMsg({ role: "tool", tool_call_id: call.id, name: call.name, content: "Skipped due to user steering", synthetic: true }); continue; }
         if (opts.signal?.aborted) { pushMsg({ role: "tool", tool_call_id: call.id, name: call.name, content: "Skipped due to abort", synthetic: true }); stopReason = "aborted"; continue; }
-        const toolRes = await runTool(call, toolMap, { cwd, sessionId, signal: opts.signal }, toolTimeoutMs, opts.preToolHook, opts.session);
+        const toolRes = await runTool(call, toolMap, { cwd, sessionId, signal: opts.signal }, toolTimeoutMs, opts.preToolHook, opts.session, !!evidence);
         const offloaded = truncateAndOffload(toolRes.output, { maxBytes: opts.offloadMaxBytes, offloadDir: opts.offloadDir, cwd, id: `${sessionId}-t${turns}-${call.id}` });
         pushMsg({ role: "tool", tool_call_id: call.id, name: call.name, content: offloaded.text });
         if (opts.signal?.aborted) { stopReason = "aborted"; continue; }
         if (toolRes.ok) {
+          if (!toolRes.highRisk) evidence?.record(call, offloaded.text);
           lastFailureKey = null;
           consecutiveFailures = 0;
         } else if (maxConsecutiveToolFailures > 0) {
@@ -214,6 +241,7 @@ export async function agentLoop(opts: AgentLoopOptions): Promise<LoopResult> {
       if (stopReason === "aborted") break outer;
       // 必须在补齐所有 tool_result 之后再注入新的 user steering 指令，保证严格消息角色时序，并重置旧任务的失败连续计数
       if (steering) {
+        if (evidence) evidence.prompt += "\n" + steering;
         lastFailureKey = null;
         consecutiveFailures = 0;
         pushMsg(buildUserMessageWithMetadata(steering, getMeta()));
@@ -230,8 +258,9 @@ export async function agentLoop(opts: AgentLoopOptions): Promise<LoopResult> {
     lastFailureKey = null;
     consecutiveFailures = 0;
     pushMsg(buildUserMessageWithMetadata(followUp, getMeta()));
+    if (opts.arbiter) evidence = new GroundingEvidence(followUp);
   }
 
   const finalText = [...messages].reverse().find((m) => m.role === "assistant" && m.content)?.content ?? "";
-  return { finalText, messages, turns, usage, cacheHitRate: usage.promptTokens > 0 ? usage.cachedTokens / usage.promptTokens : 0, stopReason, prefixHash: lastHash };
+  return { finalText, messages, turns, usage, cacheHitRate: usage.promptTokens > 0 ? usage.cachedTokens / usage.promptTokens : 0, stopReason, prefixHash: lastHash, ...(phaseRoute && { phaseRoute }) };
 }

@@ -10,6 +10,7 @@ import path from "node:path";
 import { createInterface } from "node:readline/promises";
 import { composeSystemPromptWithMemory, loadFrozenMemorySnapshot } from "./dream.js";
 import { agentLoop } from "./loop.js";
+import { createArbiter } from "./arbiter.js";
 import { createMcpMetaTools, measureMcpPrefixOverhead, StdioMcpBridge } from "./mcp-bridge.js";
 import { createProvider, makeUsage, MockReplayProvider, parseOptionalTemp } from "./provider.js";
 import { createHarnessServer, createInteractiveMockProvider, DEFAULT_HITL_TIMEOUT_MS, DEFAULT_SERVER_PORT } from "./server.js";
@@ -155,8 +156,15 @@ async function main() {
   }
   let mode: "pr" | "warroom" = "warroom", cwd = process.cwd(), sessionId = "", memoryDir = "", useMock = false, useMcp = false, hitl: "prompt" | "deny" | "approve" = "prompt";
   const promptParts: string[] = [];
+  let arbiterModel: string | undefined;
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
+    if (a === "--dual-brain" || a === "--preemptive-compaction") continue;
+    if (a === "--arbiter-model") {
+      if (!args[i + 1] || args[i + 1]!.startsWith("--")) throw new Error("Missing --arbiter-model value");
+      arbiterModel = args[++i];
+      continue;
+    }
     if (a === "pr" || a === "warroom") mode = a; else if (a === "--mock") useMock = true; else if (a === "--mcp") useMcp = true; else if (a === "--deny-hitl") hitl = "deny"; else if (a === "--approve-hitl") hitl = "approve"; else if (a === "--cwd" && args[i + 1]) cwd = args[++i]!; else if (a === "--session" && args[i + 1]) sessionId = args[++i]!; else if (a === "--memory-dir" && args[i + 1]) memoryDir = args[++i]!; else promptParts.push(a);
   }
 
@@ -209,6 +217,8 @@ async function main() {
     const session = new SessionStore(sessionId || `${mode}-${Date.now()}`);
     const result = await agentLoop({
       provider, staticSystemPrompt: systemPrompt, tools, initialPrompt: prompt, cwd, session, preToolHook,
+      arbiter: args.includes("--dual-brain") ? createArbiter(useMock, arbiterModel) : undefined,
+      preemptiveCompaction: { enabled: args.includes("--preemptive-compaction") },
       // 动态上下文只通过回调挂到最新 user 消息尾部，严禁污染 STATIC_SYSTEM_PROMPT
       runtimeMetadata: () => ({ mode, branch: currentBranch(cwd), cwd, timestamp: new Date().toISOString() }),
       onTurn: ({ turn, usage, prefixHash }) => {
@@ -218,6 +228,7 @@ async function main() {
     });
 
     console.log(`\n${result.finalText}\n`);
+    if (result.phaseRoute) console.log(`[arbiter] ${result.phaseRoute.arbiterModel} ${result.phaseRoute.status} ${result.phaseRoute.arbiterLatencyMs}ms`);
     console.log(`turns=${result.turns} | tokens=${result.usage.totalTokens} (prompt=${result.usage.promptTokens}, cached=${result.usage.cachedTokens}) | cache_hit_rate=${(result.cacheHitRate * 100).toFixed(1)}% | stop=${result.stopReason} | session_path=${session.filePath}`);
   } finally {
     // 无论成功或抛错，必先优雅释放 MCP 子进程，避免悬挂句柄

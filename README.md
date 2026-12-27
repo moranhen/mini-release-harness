@@ -2,7 +2,7 @@
 
 > **Language**: **English** | [简体中文](./README.zh-CN.md)
 
-A minimal, production-style TypeScript Agent Harness (**`src/` = 4,119 total lines** across 11 modules including Chinese engineering comments — **zero heavy agent frameworks, only 1 runtime dependency: `zod`**) for local Git repositories — featuring a **PR Review & Release Warroom Agent**, **KV-Cache Prefix Guard**, **Tool Circuit Breaker & Turn-0 Frozen `AGENTS.md` Loader**, **Pre-Tool Fail-Closed HITL Gate**, **Native `node:http` Multi-Session SSE Server & Zero-Build Observability Dashboard**, **Stdio MCP Lazy-Loading**, **6-Element LLM Iterative Compaction**, **Offline Dreaming (CoW + Snapshot-per-Session)**, **Append-Only JSONL Sessions**, and a **12-Case Automated Eval Suite** (`Code pass^k` + `LLM-as-Judge pass@1` + Grader Negative Tests).
+A minimal, production-style TypeScript Agent Harness (**`src/` = 6,107 total lines** across 12 modules including Chinese engineering comments — **zero heavy agent frameworks, only 1 runtime dependency: `zod`**) for local Git repositories — featuring a **PR Review & Release Warroom Agent**, **KV-Cache Prefix Guard**, **Tool Circuit Breaker & Turn-0 Frozen `AGENTS.md` Loader**, **Pre-Tool Fail-Closed HITL Gate**, **Native `node:http` Multi-Session SSE Server & Zero-Build Observability Dashboard**, **Stdio MCP Lazy-Loading**, **6-Element LLM Iterative Compaction**, **Offline Dreaming (CoW + Snapshot-per-Session)**, **Append-Only JSONL Sessions**, and a **12-Case Automated Eval Suite** (`Code pass^k` + `LLM-as-Judge pass@1` + Grader Negative Tests).
 
 Built with **Node.js 20+**, **TypeScript**, **`tsx`**, **`zod`** (sole runtime dependency), native **`fetch`**, and native **`node:http`** only — no LangChain, Vercel AI SDK, Express, or LlamaIndex.
 
@@ -64,7 +64,7 @@ This repository demonstrates a practical **OpenSpec (Fission AI) + Harness Engin
 
 ---
 
-## Directory & Line Budget (`src/` = 4,119 total lines via `wc -l src/*.ts`, 1 runtime dep: `zod`)
+## Directory & Line Budget (`src/` = 6,107 total lines via `wc -l src/*.ts`, 1 runtime dep: `zod`)
 
 ```text
 mini-release-harness/
@@ -83,27 +83,29 @@ mini-release-harness/
 ├── skills/
 │   ├── pr-review.md                # Cold-layer PR review SOP & anti-hallucination rules
 │   └── release-warroom.md          # Cold-layer release risk grading SOP ("待确认" rule)
-├── src/                            # 4,119 total lines (incl. Chinese comments, zero heavy frameworks)
-│   ├── types.ts                    #  135 lines — core contracts, reasoning_content/items & SessionEvent/Metrics types
-│   ├── cli.ts                      #  228 lines — CLI & `serve` entry, live cache hit-rate, --mcp, --memory-dir & HITL
+├── src/                            # 6,107 total lines (incl. Chinese comments, zero heavy frameworks)
+│   ├── arbiter.ts                  #   83 lines — read-only grounding review, timeout fallback & model selection
+│   ├── types.ts                    #  148 lines — core contracts, reasoning_content/items & SessionEvent/Metrics types
+│   ├── cli.ts                      #  239 lines — CLI & `serve` entry, live cache hit-rate, --mcp, --memory-dir & HITL
 │   ├── tools.ts                    #  228 lines — 4 hot tools, Turn-0 frozen AGENTS.md loader, symlink sandbox & flag guard
 │   ├── dream.ts                    #  236 lines — offline Dreaming (CoW vN->vN+1, anti-poisoning, Snapshot-per-Session)
-│   ├── loop.ts                     #  237 lines — dual-layer agentLoop, 3x circuit breaker, steering, timeouts & async compactor
-│   ├── provider.ts                 #  245 lines — Chat Completions + OpenAI Responses API adapters, MockReplay, sanitizer
+│   ├── loop.ts                     #  266 lines — dual-layer agentLoop, 3x circuit breaker, steering, timeouts & async compactor
+│   ├── provider.ts                 #  247 lines — Chat Completions + OpenAI Responses API adapters, MockReplay, sanitizer
 │   ├── mcp-bridge.ts               #  290 lines — opt-in stdio MCP lazy-loading bridge (2 meta-tools + Fail-Closed HITL)
-│   ├── session.ts                  #  321 lines — append-only JSONL, monotonic seq, slicing, metrics aggregation & resume
-│   ├── context.ts                  #  483 lines — sha256 prefix guard, UTF-8 offload, 75% 6-element iterative compaction
-│   ├── dashboard.ts                #  661 lines — zero-build Observability & Async HITL Web Dashboard (pure HTML/CSS/JS)
-│   └── server.ts                   # 1055 lines — native node:http multi-session SSE server, CSRF guards & async HITL
+│   ├── session.ts                  #  329 lines — append-only JSONL, monotonic seq, slicing, metrics aggregation & resume
+│   ├── context.ts                  #  607 lines — sha256 prefix guard, UTF-8 offload, 75% 6-element iterative compaction
+│   ├── dashboard.ts                # 2292 lines — zero-build Observability & Async HITL Web Dashboard (pure HTML/CSS/JS)
+│   └── server.ts                   # 1142 lines — native node:http multi-session SSE server, CSRF guards & async HITL
 ├── examples/
 │   └── mock-enterprise-mcp.ts      # 20-tool local stdio JSON-RPC 2.0 enterprise MCP server (Jira/Jenkins/GitLab/Sentry/Feishu)
-├── tests/                          # 50 deterministic node:test cases across 10 suites (0 API key, ~2.3s)
+├── tests/                          # 70 deterministic node:test cases across 12 suites (0 API key)
+│   ├── planb.test.ts               # 18 tests — prewarm, atomic swap, cancellation, evidence gating & replay
 │   ├── runtime.test.ts             # 25 tests — runtime invariants, circuit breaker, Turn-0 AGENTS.md, dual protocols & HITL
 │   ├── mcp-bridge.test.ts          #  5 tests — real stdio MCP handshake, -92.2% prefix overhead, zero drift & HITL
 │   ├── compaction.test.ts          #  4 tests — 6-element LLM iterative merge, offload guardrail & HTTP 500 fallback
 │   ├── grader-negative.test.ts     #  4 tests — negative grader tests catching keyword stuffing, hallucinations & bypasses
 │   ├── dream.test.ts               #  4 tests — CoW v1->v2, anti-poisoning, concurrent Snapshot-per-Session zero drift
-│   └── server.test.ts              #  8 tests — multi-session SSE/Last-Event-ID, steering lock, CSRF/415/413 & async HITL
+│   └── server.test.ts              # 10 tests — multi-session SSE/Last-Event-ID, steering lock, CSRF/415/413 & async HITL
 └── evals/
     ├── fixtures/                   # 12 self-contained isolated fixtures (incl. 78KB noisy CI log)
     ├── cases.json                  # 4 PR + 3 Warroom + 2 Ambiguous + 2 Injection + 1 Noisy Log
@@ -126,7 +128,7 @@ cp .env.example .env
 # 1. Strict TypeScript typecheck
 npm run typecheck
 
-# 2. Deterministic unit tests (50 tests across 10 suites, zero API key, ~2.3s)
+# 2. Deterministic unit tests (70 tests across 12 suites, zero API key)
 npm test
 
 # 3. Native HTTP/SSE Multi-Session Server & Zero-Build Observability/HITL Dashboard
@@ -152,6 +154,14 @@ npm run eval -- --live --k 3         # Full live pass^3 + pass@1 benchmark (36 t
 > **Multi-Model, Dual-Protocol & Cross-Family Judge**: Leave `LLM_TEMPERATURE` / `JUDGE_TEMPERATURE` blank for OpenAI reasoning models (request body omits `temperature` completely to avoid HTTP 400). Set `LLM_API_FORMAT=responses` to use the OpenAI Responses API (`/v1/responses`) for full-reasoning function calling without touching `loop.ts`/`context.ts`/`tools.ts`. Set `JUDGE_BASE_URL` / `JUDGE_MODEL` / `JUDGE_API_KEY` in `.env` to eliminate self-evaluation bias.
 
 ---
+
+### Optional background compaction and grounding review
+
+Run `npm run dev -- warroom --mock --deny-hitl --preemptive-compaction --dual-brain` offline. Both options default to off. Set `preemptiveCompaction: { enabled: true }` on `agentLoop` to prepare a summary at 60% and install it at 75%. Override `prewarmRatio` and `compactRatio` independently of the legacy threshold.
+
+With `--dual-brain`, successful reads allow one tools-free review of the request, observed evidence and Probe draft. Live mode sends that data to the Arbiter endpoint. Configure `ARBITER_BASE_URL`, `ARBITER_API_KEY`, `ARBITER_MODEL` and `ARBITER_API_FORMAT` as needed. The CLI flag `--arbiter-model` overrides the model. A configured GPT Judge endpoint with credentials defaults to `gpt-6.2-sol` via Responses. Otherwise the default is `deepseek-reasoner` on the Probe endpoint. Errors and timeouts preserve the draft.
+
+Run `npm run eval -- --live --k 1 --dual-brain` to measure routing with the same graders. See the [12-case comparison](openspec/changes/archive/2026-12-27-v3-planb-preemptive-compaction-dual-routing/evaluation.md) for quality, latency and token usage.
 
 ## Eval Results
 
@@ -310,7 +320,7 @@ Zero-cost deterministic verification (real isolated Git repos, real `read_file`/
 ## Roadmap (v3+)
 
 - [x] **Local Multi-Session HTTP/SSE Server, Async HITL & Observability Dashboard (Shipped in v3)**: Native `node:http` server with `Last-Event-ID` replay, per-session steering lock, CSRF/Origin/Content-Type guards, idempotent Fail-Closed async HITL, and zero-build Web Dashboard (`npm run serve -- --mock`).
-- [ ] **Dual-Watermark Pre-emptive Compaction (60% / 75%)**: Trigger a non-blocking background 6-element summary draft (with `AbortSignal`) at 60% context budget while keeping the active message prefix untouched (`prefix_drift = 0`), then atomically swap on reaching 75% (mirroring the CoW snapshot model in `src/dream.ts`).
-- [ ] **Phase-Aware Dual-Brain Routing (Cheap Probe → Strong Arbiter)**: Reuse vendor-neutral `messages` and `transformMessages()` to run early tool-loop evidence collection on a fast low-cost model (maximizing KV-Cache reuse), then one-way escalate only the final Go/No-Go grounding verdict (or pre-HITL check) to a frontier reasoning model — avoiding ping-pong cache thrashing while cutting reasoning cost.
+- [x] **Background compaction** prepares a summary at 60% and reuses it at 75%.
+- [x] **Phase-aware routing** runs one read-only Arbiter turn after Probe evidence gathering and preserves the draft on failure.
 - [ ] **Durable Remote HITL Persistence & IM Approval Cards**: Extend v3's async HITL gateway with durable external checkpoints (PostgreSQL / Temporal-style suspension across long outages) and interactive Feishu / Slack approval cards that inject reviewer revision feedback directly into the resumed `Steering` queue.
 - [ ] **Multi-Repo Contract Guard & Dreaming Poison Alerts**: Extend `collect_release_context` to parallel-collect diffs across multiple coupled repositories (e.g., shared C++ SDK + Android + iOS) to catch cross-repo contract drift, and emit security alerts whenever offline Dreaming records `filteredUnsafeCount > 0`.

@@ -8,7 +8,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import type { AgentMessage, LLMProvider, ToolDef, WireToolDef } from "./types.js";
+import type { AgentMessage, LLMProvider, PreemptiveCompactionConfig, ToolDef, WireToolDef } from "./types.js";
 
 // 前缀漂移显式异常：一旦第 2 轮起前缀 sha256 变化即快速暴露，避免线上静默丢失 70%+ 的 KV-Cache 命中率
 export class PrefixDriftError extends Error {
@@ -400,17 +400,18 @@ export function createLlmIterativeCompactor(
     }
     userPromptParts.push(`<delta_messages>\n${formatDeltaMessagesForCompactor(delta)}\n</delta_messages>`);
 
-    const signal = opts.timeoutMs
-      ? (input.signal ? AbortSignal.any([input.signal, AbortSignal.timeout(opts.timeoutMs)]) : AbortSignal.timeout(opts.timeoutMs))
-      : input.signal;
+    const timeout = opts.timeoutMs ? new AbortController() : undefined;
+    const timer = timeout ? setTimeout(() => timeout.abort(), opts.timeoutMs) : undefined;
+    const signal = timeout && input.signal ? AbortSignal.any([input.signal, timeout.signal]) : timeout?.signal ?? input.signal;
 
     try {
-      const res = await provider.complete({
+      const request = provider.complete({
         systemPrompt,
         messages: [{ role: "user", content: userPromptParts.join("\n\n") }],
         tools: [],
         signal,
       });
+      const res = await (signal ? withAbort(request, signal) : request);
       const body = stripOuterCompactedTags(res.message.content ?? "");
       if (!body || !hasSixElementSkeleton(body)) {
         throw new Error("Compactor LLM output is empty or missing required 6-element headings");
@@ -426,6 +427,8 @@ export function createLlmIterativeCompactor(
         signal: input.signal,
       });
       return wrapCompactedContext("deterministic-fallback", iteration, delta.length, fallbackBody);
+    } finally {
+      clearTimeout(timer);
     }
   };
 }
@@ -436,12 +439,15 @@ function findCompactionSplit(messages: AgentMessage[], opts: TransformContextOpt
   if (estimatedTokensBefore <= (opts.contextWindowTokens ?? 32_000) * (opts.compactThreshold ?? 0.75) || messages.length <= 1) {
     return { estimatedTokensBefore, split: 0 };
   }
+  return { estimatedTokensBefore, split: safeSplit(messages, opts.keepRecentMessages) };
+}
+
+function safeSplit(messages: AgentMessage[], keepRecentMessages = 4): number {
   // 边界保护 1：切分点不得落在 role === "tool" 上，否则会拆散 assistant(tool_calls) 与其 tool_result 引发上游 API 400 报错
-  let split = Math.max(1, messages.length - (opts.keepRecentMessages ?? 4));
+  let split = Math.max(1, messages.length - keepRecentMessages);
   while (split > 1 && messages[split]?.role === "tool") split--;
   while (split < messages.length && messages[split]?.role === "tool") split++;
-  if (split <= 0 || split >= messages.length) return { estimatedTokensBefore, split: 0 };
-  return { estimatedTokensBefore, split };
+  return split < messages.length ? split : 0;
 }
 
 // 边界保护 2：若保留尾部首条本身是 user 消息，则与摘要合并为单条 user，避免产生连续两条 user 消息触发严格模型 API 校验报错
@@ -471,13 +477,131 @@ export async function transformContextAsync(messages: AgentMessage[], opts: Tran
     return { messages: mergeCompactedTail(summary, tail), compacted: true, droppedCount: split, estimatedTokensBefore, summary };
   }
 
-  const { previousSummary, iteration, deltaMessages } = extractPreviousCompaction(dropped);
-  // 若待裁区间只剩上一轮纯摘要且无任何新增 delta 消息，跳过无意义二次压缩，避免空转消耗 Token
-  if (!deltaMessages.length) return { messages, compacted: false, droppedCount: 0, estimatedTokensBefore, summary: "" };
-
-  const raw = (await opts.compactor({ droppedMessages: deltaMessages, previousSummary, iteration, signal: opts.signal })).trim();
-  const summary = /^<compacted_context\b[^>]*>[\s\S]*<\/compacted_context>$/i.test(raw)
-    ? raw
-    : wrapCompactedContext(opts.compactor === deterministicSixElementSummarize ? "deterministic-fallback" : "custom", iteration, deltaMessages.length, stripOuterCompactedTags(raw));
+  const summary = await summarizePrefix(dropped, opts.compactor, opts.signal);
+  if (!summary) return { messages, compacted: false, droppedCount: 0, estimatedTokensBefore, summary: "" };
   return { messages: mergeCompactedTail(summary, tail), compacted: true, droppedCount: split, estimatedTokensBefore, summary };
+}
+
+async function summarizePrefix(dropped: AgentMessage[], compactor: CompactionSummarizer, signal?: AbortSignal, guard = false) {
+  const { previousSummary, iteration, deltaMessages } = extractPreviousCompaction(dropped);
+  // Avoid repeatedly compacting a previous summary with no new delta.
+  if (!deltaMessages.length) return undefined;
+  const paths = guard ? extractOffloadLogPaths(messageTexts(dropped)) : [];
+  const raw = (await compactor({ droppedMessages: deltaMessages, previousSummary, iteration, signal })).trim();
+  if (guard && !stripOuterCompactedTags(raw)) return undefined;
+  const wrapped = /^(<compacted_context\b[^>]*>)([\s\S]*)(<\/compacted_context>)$/i.exec(raw);
+  if (wrapped) return wrapped[1]! + ensureOffloadPointers(wrapped[2]!, paths) + wrapped[3]!;
+  const mode = compactor === deterministicSixElementSummarize ? "deterministic-fallback" : "custom";
+  return wrapCompactedContext(mode, iteration, deltaMessages.length, ensureOffloadPointers(stripOuterCompactedTags(raw), paths));
+}
+
+// A provider/compactor that ignores cancellation must not hold up loop teardown.
+// The underlying Promise is observed even after abort, so late rejections are consumed.
+export async function withAbort<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) { void work.catch(() => {}); throw signal.reason ?? new Error("Aborted"); }
+  let onAbort: () => void = () => {};
+  try {
+    return await Promise.race([work, new Promise<never>((_, reject) => {
+      onAbort = () => reject(signal.reason ?? new Error("Aborted"));
+      signal.addEventListener("abort", onAbort, { once: true });
+    })]);
+  } finally { signal.removeEventListener("abort", onAbort); }
+}
+
+interface CompactionDraft {
+  controller: AbortController;
+  splitIndex: number;
+  prefix: string;
+  summary: Promise<string | undefined>;
+}
+
+function matchesDraft(messages: AgentMessage[], { splitIndex, prefix }: CompactionDraft): boolean {
+  return splitIndex < messages.length && messages[splitIndex]?.role !== "tool"
+    && JSON.stringify(messages.slice(0, splitIndex)) === prefix;
+}
+
+function installSummary(summary: string, tail: AgentMessage[]): AgentMessage[] {
+  const merged: AgentMessage[] = [{ role: "user", content: summary, synthetic: true }];
+  for (const message of tail) {
+    const last = merged[merged.length - 1]!;
+    if (last.role === "user" && message.role === "user") {
+      merged[merged.length - 1] = { ...message, synthetic: undefined, content: `${last.content ?? ""}\n\n${message.content ?? ""}` };
+    } else merged.push(message);
+  }
+  return merged;
+}
+
+type ScheduledResult = TransformContextResult & { mode?: "preemptive-swap" | "standard"; waitMs?: number };
+
+/** One loop owns one draft. Appending new turns never invalidates its captured prefix. */
+export class PreemptiveCompaction {
+  private draft?: CompactionDraft;
+  readonly prewarmRatio: number;
+  readonly compactRatio: number;
+
+  constructor(config: PreemptiveCompactionConfig) {
+    this.prewarmRatio = config.prewarmRatio ?? 0.60;
+    this.compactRatio = config.compactRatio ?? 0.75;
+    if (!(this.prewarmRatio > 0 && this.prewarmRatio < this.compactRatio && this.compactRatio <= 1)) {
+      throw new Error("Expected 0 < prewarmRatio < compactRatio <= 1");
+    }
+  }
+
+  dispose(): void {
+    this.draft?.controller.abort();
+    this.draft = undefined;
+  }
+
+  private start(messages: AgentMessage[], splitIndex: number, opts: TransformContextAsyncOptions): CompactionDraft {
+    const controller = new AbortController();
+    const signal = opts.signal ? AbortSignal.any([opts.signal, controller.signal]) : controller.signal;
+    const dropped = messages.slice(0, splitIndex);
+    const prefix = JSON.stringify(dropped);
+    const snapshot = structuredClone(dropped);
+    const work = summarizePrefix(snapshot, opts.compactor ?? deterministicSixElementSummarize, signal, true);
+    // Observe failure immediately, even if the loop exits before the high threshold.
+    const summary = withAbort(work, signal).catch(() => {
+      controller.abort();
+      return undefined;
+    });
+    return { controller, splitIndex, prefix, summary };
+  }
+
+  async beforeCall(messages: AgentMessage[], opts: TransformContextAsyncOptions): Promise<ScheduledResult> {
+    const estimatedTokensBefore = estimateTokens(messages, opts.systemPrompt);
+    const unchanged = { messages, compacted: false, droppedCount: 0, estimatedTokensBefore, summary: "" };
+    if (opts.signal?.aborted) { this.dispose(); return unchanged; }
+    if (this.draft && !matchesDraft(messages, this.draft)) this.dispose();
+    const ratio = estimatedTokensBefore / (opts.contextWindowTokens ?? 32_000);
+    if (ratio < this.prewarmRatio) return unchanged;
+
+    const prewarmed = !!this.draft;
+    if (!this.draft) {
+      const split = safeSplit(messages, opts.keepRecentMessages);
+      if (!split) return unchanged;
+      this.draft = this.start(messages, split, opts);
+    }
+    if (ratio < this.compactRatio) return unchanged;
+
+    const draft = this.draft;
+    const started = performance.now();
+    let summary = await draft.summary;
+    const waitMs = Math.round(performance.now() - started);
+    this.dispose();
+    if (opts.signal?.aborted) return unchanged;
+    let split = draft.splitIndex;
+    let mode: ScheduledResult["mode"] = prewarmed ? "preemptive-swap" : "standard";
+    if (!summary || !matchesDraft(messages, draft)) {
+      // A failed speculative call is never retried against the network.
+      mode = "standard";
+      split = safeSplit(messages, opts.keepRecentMessages);
+      if (!split) return unchanged;
+      summary = await summarizePrefix(messages.slice(0, split), deterministicSixElementSummarize, opts.signal, true);
+      if (!summary || opts.signal?.aborted) return unchanged;
+    }
+    return {
+      messages: installSummary(summary, messages.slice(split)), compacted: true,
+      droppedCount: split, estimatedTokensBefore, summary, mode, waitMs,
+    };
+  }
 }
