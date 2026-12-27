@@ -2,7 +2,7 @@
 
 > **语言**: [English](./README.md) | **简体中文**
 
-一个极简、生产级风格的 TypeScript Agent Harness，面向本地 Git 仓库提供 PR 审查与发版战情室能力——**零重型 Agent 框架**、**仅 1 个运行时依赖（`zod`）**，`src/` 共 **`6,191` 行代码覆盖 `12` 个模块**，配套 **`80` 条确定性测试（`13` 个套件）** 与活体 [OpenSpec 契约](./openspec/specs/)。每一处循环状态流转、KV-Cache 前缀边界、安全门禁与上下文压缩策略都清晰可见、可直接审计，没有黑盒框架魔法。
+一个极简、生产级风格的 TypeScript Agent Harness，面向本地 Git 仓库提供 PR 审查与发版战情室能力——**零重型 Agent 框架**、**仅 1 个运行时依赖（`zod`）**，`src/` 共 **`6,225` 行代码覆盖 `12` 个模块**，配套 **`82` 条确定性测试（`13` 个套件）** 与活体 [OpenSpec 契约](./openspec/specs/)。每一处循环状态流转、KV-Cache 前缀边界、安全门禁与上下文压缩策略都清晰可见、可直接审计，没有黑盒框架魔法。
 
 ### 核心能力
 
@@ -42,8 +42,9 @@ flowchart TD
 
 ```bash
 npm install
-npx tsc --noEmit && npm test        # 严格类型检查 + 13 个套件共 80 条确定性单测
+npx tsc --noEmit && npm test        # 严格类型检查 + 13 个套件共 82 条确定性单测
 npm run eval -- --mock              # 12/12 Code pass^3，100% Judge pass@1，0 HITL 越权（36 trials）
+npm run bench:compaction -- --mock  # Sync 75% vs 60%/75% 预热压缩阻塞基准（离线确定性）
 npm run serve -- --mock             # 启动零构建可观测与异步 HITL 控制台：http://127.0.0.1:3789
 ```
 
@@ -88,6 +89,21 @@ npm run eval -- --live --k 1 --arbiter-model gpt-6.2-sol
 - **置信度与方法学提示**：本组数据为 12 个用例上的**单次试跑（`k=1`）快照**——B（`9/12`）与 C（`10/12`）之间 1 例差距处于采样波动范围内（C 在 `warroom-02-cache-conditional` 耗尽 8 轮 `max_turns`，B 在纯澄清题跳过 Arbiter 后丢掉 `ambig-01-vague-pr`）。此外，`gpt-6.2-sol` 与 `gpt-6.3-astra` 裁判同属一个模型家族，且各组绑定各自的接口协议。
 - **完整明细**：分阶段 Token 拆解（缓存输入 / 未命中输入 / 输出）、逐例失败归因与复现命令见 [evaluation.md](./openspec/changes/archive/2026-12-27-v3-planb-preemptive-compaction-dual-routing/evaluation.md)。
 
+### 预热压缩实测基准（`2189c5b` · `k=3` · 真实 `deepseek-chat` + `gpt-6.3-astra` 裁判）
+
+3 阶段控制变量长会话对比（`contextWindowTokens=5500`、`keepRecentMessages=2`、`compactRatio=0.75`、交替顺序 `S#1..P#3`，命令 `npm run bench:compaction -- --live --k 3`）：
+
+| 指标 | Group S · 同步 75% 阻塞压缩 | Group P · 60%/75% 后台预热压缩 |
+| --- | ---: | ---: |
+| 触发压缩 / 预热切换命中（`llm-iterative`） | `3/3` / `0/3`（`3` 次调用，`0` 降级） | `3/3` / `3/3`（`6` 次调用，`0` 降级） |
+| 首次 75% 边界阻塞 — 均值 / 最大 | `5,168.61 ms` / `5,377.65 ms` | **`0.97 ms`** / `2.09 ms`（**`-99.98%`**） |
+| 全会话累计阻塞 — 均值 / 最大 | `5,168.61 ms` / `5,377.65 ms` | `5,392.46 ms` / `5,589.34 ms`（`+4.3%`） |
+| 端到端均值耗时 / 前缀漂移 | `20,070 ms` / `0` | `22,897 ms` / `0` |
+| Code 召回 `pass^3` / Judge Recall · Grounding | `3/3` / `3/3` · `0/3` | `3/3` / `3/3` · `0/3` |
+| 总 Token 均值（Agent + 压缩）/ KV-Cache | `29,118`（`24,470+4,648`）/ `67.4%` | `33,449`（`25,411+8,038`，`+14.9%`）/ `54.6%` |
+
+- **坦诚权衡**：60%/75% 预热压缩将首次 75% 轮次边界阻塞从 **`5,169 ms` 压至 `0.97 ms`（`-99.98%`）**，且保持 `0` 漂移与 `3/3` 压缩后事实召回（`0/6` 重读早期文件）。但由于 60% 切分点更浅（折叠 `5` 条 vs 同步组的 `9` 条），切换后残留上下文仍占 ~60%，下一轮读取清单文件时再次突破 75% 触发了第二次 `sync_fallback` 压缩（`+5.4s` 且多耗 `+3,390` 压缩 Token）——实测说明预热压缩必须配合切换后立即重装预热（或足够余量），才能把单次边界加速转化为端到端净收益。逐次明细见 [evaluation.md](./openspec/changes/archive/2026-12-27-v3-planb-preemptive-compaction-dual-routing/evaluation.md#2-6075-pre-emptive-compaction-vs-sync-75-live-benchmark-k3)。
+
 ---
 
 ## 工程哲学：面向删除的设计（"Unhobbling"）
@@ -108,9 +124,9 @@ npm run eval -- --live --k 1 --arbiter-model gpt-6.2-sol
 ```text
 mini-release-harness/
 ├── AGENTS.md                           # 24 行 — 极薄根契约：目录地图、精确验证命令与 Never 红线
-├── src/                                # 共 6,191 行，覆盖 12 个模块（仅 1 个运行时依赖：zod）
+├── src/                                # 共 6,225 行，覆盖 12 个模块（仅 1 个运行时依赖：zod）
 │   ├── arbiter.ts          (128)       # 零工具只读证据复核、超时保底回退与端点路由选择
-│   ├── types.ts            (158)       # 核心契约、推理透传结构与 SessionEvent / Metrics 类型
+│   ├── types.ts            (160)       # 核心契约、推理透传结构与 SessionEvent / Metrics 类型
 │   ├── tools.ts            (228)       # 4 个热层工具、Turn-0 冻结 AGENTS.md 加载、safePath 与防注入
 │   ├── dream.ts            (236)       # 离线 CoW Dreaming（vN->vN+1、防投毒、Snapshot-per-Session）
 │   ├── cli.ts              (244)       # CLI 与 `serve` 入口、实时缓存命中率与 TTY/非 TTY HITL
@@ -118,11 +134,11 @@ mini-release-harness/
 │   ├── loop.ts             (276)       # 双层 agentLoop、3 连败熔断器、Steering 插话与预热压缩调度
 │   ├── mcp-bridge.ts       (290)       # 可选 stdio MCP 懒加载桥接器（2 固定元工具 + 动态 HITL）
 │   ├── session.ts          (321)       # Append-only JSONL 持久化、单调 seq、切片与跨重启恢复
-│   ├── context.ts          (610)       # SHA-256 前缀守护、UTF-8 落盘、60%/75% 6 要素增量压缩
+│   ├── context.ts          (642)       # SHA-256 前缀守护、UTF-8 落盘、60%/75% 6 要素增量压缩
 │   ├── server.ts          (1142)       # 原生 node:http 多会话 SSE 服务端、CSRF 防护与异步 HITL
 │   └── dashboard.ts       (2299)       # 零构建三栏双语可观测与 HITL 控制台（纯 HTML/CSS/JS）
-├── tests/                              # 80 条确定性 node:test 测试，覆盖 13 个套件（无需 API Key）
-│   ├── planb.test.ts        (28)       # 预热、原子切换、取消传播、按证据路由及回放
+├── tests/                              # 82 条确定性 node:test 测试，覆盖 13 个套件（无需 API Key）
+│   ├── planb.test.ts        (30)       # 预热、原子切换、阻塞遥测、取消传播、按证据路由及回放
 │   ├── runtime.test.ts      (25)       # 核心不变量、熔断器、Turn-0 AGENTS.md、双协议与 HITL
 │   ├── server.test.ts       (10)       # 多会话 SSE/Last-Event-ID、Steering 锁、CSRF/415/413 与异步 HITL
 │   ├── mcp-bridge.test.ts    (5)       # 真实 stdio MCP 握手、-92.2% 前缀降幅、零漂移与 HITL
@@ -152,7 +168,7 @@ mini-release-harness/
 
 - [x] **v1 核心 Harness**：双层 `agentLoop`、KV-Cache SHA-256 前缀守护、大输出落盘、`PreToolHook` Fail-Closed HITL 门禁，以及 12 条隔离 Git 仓库 Eval（Code `pass^k` + LLM-as-Judge + Grader 负例单测）。
 - [x] **v2 上下文与安全**：Stdio MCP 懒加载（`2 → 20`）、6 要素 LLM 增量压缩、`safePath` 防软链接逃逸、离线 CoW `Dreaming`（`Snapshot-per-Session`）、3 连败工具熔断器与 Turn-0 冻结 `AGENTS.md`。
-- [x] **v3 服务化与双脑路由（OpenSpec 已归档）**：原生 `node:http` 多会话 SSE 服务端（`Last-Event-ID`、CSRF 防护、异步 HITL）+ 零构建双语控制台；可插拔 60%/75% 预热压缩；阶段感知双脑路由及控制变量 A/B/C 36 次实测基准（`80/80` 测试全过）。
+- [x] **v3 服务化与双脑路由（OpenSpec 已归档）**：原生 `node:http` 多会话 SSE 服务端（`Last-Event-ID`、CSRF 防护、异步 HITL）+ 零构建双语控制台；可插拔 60%/75% 预热压缩（含 `k=3` 实测阻塞基准）；阶段感知双脑路由及控制变量 A/B/C 36 次实测基准（`82/82` 测试全过）。
 
 ### 🔜 下一步（多租户生产演进）
 

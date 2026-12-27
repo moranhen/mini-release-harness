@@ -58,3 +58,43 @@ Keep `JUDGE_*` fixed across runs, load credentials privately into the process en
 - **C** sets `LLM_MODEL=gpt-6.2-sol`, `LLM_API_FORMAT=responses` and the Probe endpoint and key from the same Judge variables, with dual mode disabled.
 
 The timestamps above are the exact directory identifiers for the local, git-ignored `evals/reports/<timestamp>-live/summary.md` and adjacent `transcripts.jsonl`. Only the aggregate comparison is tracked.
+
+---
+
+## 2. 60%/75% Pre-emptive Compaction vs. Sync 75% Live Benchmark (`k=3`)
+
+All 6 live trials ran sequentially in interleaved order (`S#1, P#1, S#2, P#2, S#3, P#3`) on clean commit `2189c5b3df197a6095edd143e30cafbe4d54b11a` (`2189c5b`, report timestamp `2026-12-27T10-42-22-195Z`). Both groups ran the identical 3-stage multi-turn session on isolated temporary Git repositories (`ISSUES.md` with P0 `REL-501`, 64-line `src/payment.ts` with race condition on L42, >6KB `logs/deploy-staging.log` offloaded to `.tmp/tool-outputs/*.log`, `src/metrics.ts`, and `docs/release-checklist.md`) with identical `contextWindowTokens=5500`, `keepRecentMessages=2`, `compactRatio=0.75`, `deepseek-chat` Agent, `deepseek-chat` `createLlmIterativeCompactor`, and independent `gpt-6.3-astra` Judge (given exact numbered fixture files). All 6 trials shared one Probe prefix hash (`d663b80bf49b`), recorded `0` prefix drift, and had `0/6` post-compaction re-reads of Stage 1 files.
+
+### Aggregate Comparison (`k=3`)
+
+| Metric | Group S · Sync 75% Blocking | Group P · 60%/75% Pre-emptive |
+| --- | ---: | ---: |
+| Compaction Triggered | `3/3` (3 total events) | `3/3` (6 total events: 3 swap + 3 follow-on sync) |
+| Prewarm Swap Hit (1st 75% boundary) | `0/3` | `3/3` |
+| Compactor Mode (`llm-iterative` / fallback) | `3 / 0` | `6 / 0` |
+| 1st-Boundary Stall Latency — Mean / Max | **`5,168.61 ms`** / `5,377.65 ms` | **`0.97 ms`** / `2.09 ms` (**`-99.98%`**) |
+| Cumulative Session Stall — Mean / Max (P95) | **`5,168.61 ms`** / `5,377.65 ms` | **`5,392.46 ms`** / `5,589.34 ms` (`+4.3%`) |
+| Total End-to-End Duration — Mean | `20,070 ms` | `22,897 ms` (`+2,827 ms`) |
+| Prefix Drift Count | `0` | `0` |
+| Fact Recall (Code `pass^3`) | `PASS (3/3)` | `PASS (3/3)` |
+| Judge Recall / Grounding (`gpt-6.3-astra`) | `3/3` · `0/3` | `3/3` · `0/3` |
+| Total Tokens — Mean (Agent + Compactor) | `29,118` (`24,470 + 4,648`) | `33,449` (`25,411 + 8,038`, `Δ +4,331` / `+14.9%`) |
+| Agent KV-Cache Hit Rate | `67.4%` | `54.6%` (`-12.8pp`) |
+
+### Per-Trial Breakdown
+
+| Group | Trial | Compaction Events (Mode / Summary / Stall) | Total Stall | Compactor Call | E2E Duration | Drift | Code | Judge (R/G) | Total Tokens (Agent + Comp) |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: |
+| S · Sync 75% | #1 | `sync_blocking` / `llm-iterative` (`5,377.65 ms`, drop 9 @ `5,479` tok) | `5,377.65 ms` | `5,373 ms` | `22,331 ms` | `0` | PASS | `1/0` | `30,393` (`25,647 + 4,746`) |
+| P · Pre-emptive | #1 | `preemptive_swap` (`2.09 ms`, drop 5 @ `5,351` tok) → `sync_fallback` (`5,424.09 ms`, drop 7 @ `4,236` tok) | `5,426.18 ms` | `9,014 ms` | `22,764 ms` | `0` | PASS | `1/0` | `32,461` (`24,581 + 7,880`) |
+| S · Sync 75% | #2 | `sync_blocking` / `llm-iterative` (`4,820.41 ms`, drop 9 @ `5,002` tok) | `4,820.41 ms` | `4,820 ms` | `18,546 ms` | `0` | PASS | `1/0` | `28,068` (`23,509 + 4,559`) |
+| P · Pre-emptive | #2 | `preemptive_swap` (`0.40 ms`, drop 5 @ `5,346` tok) → `sync_fallback` (`5,161.45 ms`, drop 7 @ `5,635` tok) | `5,161.85 ms` | `9,406 ms` | `23,524 ms` | `0` | PASS | `1/0` | `35,149` (`27,068 + 8,081`) |
+| S · Sync 75% | #3 | `sync_blocking` / `llm-iterative` (`5,307.78 ms`, drop 9 @ `5,118` tok) | `5,307.78 ms` | `5,307 ms` | `19,333 ms` | `0` | PASS | `1/0` | `28,894` (`24,254 + 4,640`) |
+| P · Pre-emptive | #3 | `preemptive_swap` (`0.41 ms`, drop 5 @ `5,244` tok) → `sync_fallback` (`5,588.93 ms`, drop 7 @ `4,217` tok) | `5,589.34 ms` | `9,724 ms` | `22,404 ms` | `0` | PASS | `1/0` | `32,737` (`24,583 + 8,154`) |
+
+### Honest Interpretation & Architectural Tradeoffs
+
+1. **Single-boundary stall elimination works as designed (`-99.98%`)**: At the initial 75% boundary (Turn 5), Group P swapped its background-prepared `llm-iterative` 6-element summary in **`0.97 ms` mean** (`2.09 ms`, `0.40 ms`, `0.41 ms`) vs. Group S's **`5,168.61 ms` mean** blocking wait, with `0` prefix drift, `3/3` Code `pass^3`, `3/3` Judge Recall, and `0/3` post-compaction re-reads.
+2. **Shallow-split residual effect (why cumulative stall and tokens rose in Group P)**: Because prewarm froze an earlier 60% boundary (`droppedCount = 5`) instead of Sync's later 75% boundary (`droppedCount = 9`), Group P's post-swap context remained much fuller (`~60%` vs. Group S's `~33%`). Reading `docs/release-checklist.md` on the immediately following turn pushed Group P across 75% a second time (`4,217–5,635` tok) without a queued replacement draft, triggering a synchronous `sync_fallback` compaction (`+5,161–5,589 ms` stall, a 2nd `llm-iterative` compactor call adding `+3,390` mean compactor tokens, and `-12.8pp` KV-cache hit rate from two prefix resets). This is a genuine architectural tradeoff of fixed 60%/75% prewarm-and-swap without immediate post-swap re-arming.
+3. **Grounding parity (`0/3` in both S and P)**: Both groups achieved `3/3` Code `pass^3` and `3/3` Judge Recall (all Turn-1 facts `REL-501`, `src/payment.ts:42`, `IdempotencyLockRaceException` / `ord_98421`, `.tmp/tool-outputs/*.log`, and `NO-GO` survived compaction), while single-model `deepseek-chat` lost the strict `gpt-6.3-astra` Grounding point on all 6 trials for minor over-extrapolations (e.g., citing `134` vs `133` log lines, attributing `await Promise.resolve()` to L42 instead of L43, or overstating checklist/metrics gates)—consistent with Group A's grounding gap in Section 1.
+4. **Reproduction**: Run `npm run bench:compaction -- --live --k 3` with `LLM_*` (`deepseek-chat`) and `JUDGE_*` (`gpt-6.3-astra`) loaded privately into the process environment (temperatures unset). Raw artifacts are written to git-ignored `evals/reports/2026-12-27T10-42-22-195Z-compaction-live/{summary.md,results.jsonl}`.

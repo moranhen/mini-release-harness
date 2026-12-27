@@ -2,7 +2,7 @@
 
 > **Language**: **English** | [简体中文](./README.zh-CN.md)
 
-A minimal, production-style TypeScript Agent Harness for local Git PR review and release warrooms — built with **zero heavy frameworks** and **only 1 runtime dependency (`zod`)**, totaling **`6,191` lines across `12` modules** in `src/`, verified by **`80` deterministic tests across `13` suites** and governed by living [OpenSpec contracts](./openspec/specs/). Every loop transition, KV-cache boundary, security gate, and compaction policy is explicit, auditable, and designed to be read end-to-end without framework magic.
+A minimal, production-style TypeScript Agent Harness for local Git PR review and release warrooms — built with **zero heavy frameworks** and **only 1 runtime dependency (`zod`)**, totaling **`6,225` lines across `12` modules** in `src/`, verified by **`82` deterministic tests across `13` suites** and governed by living [OpenSpec contracts](./openspec/specs/). Every loop transition, KV-cache boundary, security gate, and compaction policy is explicit, auditable, and designed to be read end-to-end without framework magic.
 
 ### Core Capabilities
 
@@ -42,8 +42,9 @@ flowchart TD
 
 ```bash
 npm install
-npx tsc --noEmit && npm test        # Strict typecheck + 80 deterministic tests across 13 suites
+npx tsc --noEmit && npm test        # Strict typecheck + 82 deterministic tests across 13 suites
 npm run eval -- --mock              # 12/12 Code pass^3, 100% Judge pass@1, 0 unauth HITL (36 trials)
+npm run bench:compaction -- --mock  # Sync 75% vs 60%/75% pre-emptive compaction stall benchmark (offline)
 npm run serve -- --mock             # Zero-build observability & async HITL cockpit at http://127.0.0.1:3789
 ```
 
@@ -88,6 +89,21 @@ All 36 trials ran sequentially on clean commit **`411d004`** across the same **1
 - **Confidence & Methodology Caveats**: Treat this as a **single-trial (`k=1`) snapshot on 12 cases** — the 1-case gap between B (`9/12`) and C (`10/12`) sits well within sampling variance (C hit `max_turns` on `warroom-02-cache-conditional`, while B skipped Arbiter on pure clarification and missed `ambig-01-vague-pr`). In addition, `gpt-6.2-sol` shares a model family with the `gpt-6.3-astra` Judge, and each group carries its own wire protocol.
 - **Full Traceability**: See [evaluation.md](./openspec/changes/archive/2026-12-27-v3-planb-preemptive-compaction-dual-routing/evaluation.md) for per-phase token splits (cached/uncached/output), exact per-case failure traces, and reproduction commands.
 
+### Pre-emptive Compaction Benchmark (`2189c5b` · `k=3` · Live `deepseek-chat` + `gpt-6.3-astra` Judge)
+
+Controlled 3-stage long-session comparison (`contextWindowTokens=5500`, `keepRecentMessages=2`, `compactRatio=0.75`, interleaved `S#1..P#3`, `npm run bench:compaction -- --live --k 3`):
+
+| Metric | Group S · Sync 75% Blocking | Group P · 60%/75% Pre-emptive |
+| --- | ---: | ---: |
+| Compaction / Prewarm Swap Hit (`llm-iterative`) | `3/3` / `0/3` (`3` calls, `0` fallback) | `3/3` / `3/3` (`6` calls, `0` fallback) |
+| 1st-Boundary Stall — Mean / Max | `5,168.61 ms` / `5,377.65 ms` | **`0.97 ms`** / `2.09 ms` (**`-99.98%`**) |
+| Cumulative Session Stall — Mean / Max | `5,168.61 ms` / `5,377.65 ms` | `5,392.46 ms` / `5,589.34 ms` (`+4.3%`) |
+| E2E Duration / Prefix Drift | `20,070 ms` / `0` | `22,897 ms` / `0` |
+| Code Recall `pass^3` / Judge Recall · Grounding | `3/3` / `3/3` · `0/3` | `3/3` / `3/3` · `0/3` |
+| Total Tokens Mean (Agent + Compactor) / KV-Cache | `29,118` (`24,470+4,648`) / `67.4%` | `33,449` (`25,411+8,038`, `+14.9%`) / `54.6%` |
+
+- **Honest Tradeoff**: Pre-emptive 60%/75% cut the first 75% turn-boundary stall by **`-99.98%`** (`5,169 ms → 0.97 ms`) with `0` drift and `3/3` post-compaction recall (`0/6` early-file re-reads). However, because the 60% split dropped fewer messages (`5` vs Sync's `9`), the post-swap context remained ~60% full and crossed 75% a second time on the next file read (`sync_fallback`, `+5.4s` and `+3,390` compactor tokens) — proving why pre-emptive compaction needs post-swap re-arming (or sufficient headroom) to turn single-boundary wins into net end-to-end savings. Full per-trial traces are in [evaluation.md](./openspec/changes/archive/2026-12-27-v3-planb-preemptive-compaction-dual-routing/evaluation.md#2-6075-pre-emptive-compaction-vs-sync-75-live-benchmark-k3).
+
 ---
 
 ## Engineering Philosophy: Design for Deletion ("Unhobbling")
@@ -108,9 +124,9 @@ All 36 trials ran sequentially on clean commit **`411d004`** across the same **1
 ```text
 mini-release-harness/
 ├── AGENTS.md                           # 24 lines — thin root contract: map, exact commands, Never redlines
-├── src/                                # 6,191 total lines across 12 modules (1 runtime dep: zod)
+├── src/                                # 6,225 total lines across 12 modules (1 runtime dep: zod)
 │   ├── arbiter.ts          (128)       # Zero-tool read-only grounding review, timeout fallback, routing
-│   ├── types.ts            (158)       # Core contracts, reasoning items, SessionEvent & metrics types
+│   ├── types.ts            (160)       # Core contracts, reasoning items, SessionEvent & metrics types
 │   ├── tools.ts            (228)       # 4 hot tools, Turn-0 frozen AGENTS.md loader, safePath, flag guard
 │   ├── dream.ts            (236)       # Offline CoW Dreaming (vN->vN+1, anti-poisoning, Snapshot-per-Session)
 │   ├── cli.ts              (244)       # CLI & `serve` entrypoint, live cache metrics, TTY/non-TTY HITL
@@ -118,11 +134,11 @@ mini-release-harness/
 │   ├── loop.ts             (276)       # Dual-layer agentLoop, 3x circuit breaker, steering & prewarm hooks
 │   ├── mcp-bridge.ts       (290)       # Opt-in stdio MCP lazy-loading bridge (2 meta-tools + dynamic HITL)
 │   ├── session.ts          (321)       # Append-only JSONL store, monotonic seq, slicing & restart recovery
-│   ├── context.ts          (610)       # SHA-256 prefix guard, UTF-8 offload, 60%/75% 6-element compaction
+│   ├── context.ts          (642)       # SHA-256 prefix guard, UTF-8 offload, 60%/75% 6-element compaction
 │   ├── server.ts          (1142)       # Native node:http multi-session SSE server, CSRF guards, async HITL
 │   └── dashboard.ts       (2299)       # Zero-build 3-column bilingual observability & HITL cockpit (HTML/CSS/JS)
-├── tests/                              # 80 deterministic node:test cases across 13 suites (zero API key)
-│   ├── planb.test.ts        (28)       # Prewarm, atomic swap, cancellation, evidence gating & replay
+├── tests/                              # 82 deterministic node:test cases across 13 suites (zero API key)
+│   ├── planb.test.ts        (30)       # Prewarm, atomic swap, stall telemetry, cancellation & replay
 │   ├── runtime.test.ts      (25)       # Runtime invariants, circuit breaker, Turn-0 AGENTS.md, dual protocols
 │   ├── server.test.ts       (10)       # Multi-session SSE/Last-Event-ID, steering lock, CSRF/415/413, HITL
 │   ├── mcp-bridge.test.ts    (5)       # Real stdio MCP handshake, -92.2% prefix overhead, zero drift & HITL
@@ -152,7 +168,7 @@ mini-release-harness/
 
 - [x] **v1 Core Harness**: Dual-layer `agentLoop`, KV-Cache SHA-256 prefix guard, large-output offloading, `PreToolHook` Fail-Closed HITL, and 12-case isolated Git fixture Eval (Code `pass^k` + LLM-as-Judge + Grader negative tests).
 - [x] **v2 Context & Safety**: Stdio MCP lazy-loading (`2 → 20`), 6-element LLM iterative compaction, `safePath` symlink defense, offline CoW `Dreaming` (`Snapshot-per-Session`), 3x tool circuit breaker, and Turn-0 frozen `AGENTS.md`.
-- [x] **v3 Serving & Routing (OpenSpec-archived)**: Native `node:http` multi-session SSE server (`Last-Event-ID`, CSRF guards, async HITL) + zero-build bilingual cockpit; pluggable 60%/75% pre-emptive compaction; Phase-Aware Dual-Brain routing with controlled A/B/C 36-trial live benchmark (`80/80` tests).
+- [x] **v3 Serving & Routing (OpenSpec-archived)**: Native `node:http` multi-session SSE server (`Last-Event-ID`, CSRF guards, async HITL) + zero-build bilingual cockpit; pluggable 60%/75% pre-emptive compaction (`k=3` stall benchmark); Phase-Aware Dual-Brain routing with controlled A/B/C 36-trial live benchmark (`82/82` tests).
 
 ### 🔜 Next (Multi-Tenant Production Scale)
 
