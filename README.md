@@ -13,18 +13,27 @@ A minimal, production-style TypeScript Agent Harness for local Git PR review and
 5. **Phase-Aware Dual-Brain Routing, Offline Dreaming & Automated Eval**: Optional Probe + zero-tool single-turn Arbiter verification (`--dual-brain`), CoW Snapshot-per-Session offline Dreaming with anti-poisoning filters, and a 12-case isolated Git fixture Eval suite (Code Grader `pass^k` + 4-item binary LLM-as-Judge `pass@1` + Grader Negative Tests).
 
 ```mermaid
-flowchart LR
-    Prefix["Frozen Turn-0 Prefix: Prompt + AGENTS.md + Memory vN + Sorted Tools"] --> Guard["SHA-256 Prefix Guard"]
-    Guard --> Loop["Dual-Layer agentLoop (60%/75% Compaction + 3x Circuit Breaker + Steering)"]
-    Loop --> Provider["Chat / Responses / Mock Provider"]
-    Provider -- "tool_calls" --> Hook["PreToolHook (Fail-Closed HITL)"]
-    Hook -- "Allow" --> Tools["4 Hot Tools (safePath) + Stdio MCP (2 → 20)"]
-    Tools --> Offload["UTF-8 Offload (>4KB → .tmp/tool-outputs)"]
-    Offload --> Loop
-    Hook -- "Deny" --> Loop
-    Provider -- "Draft" --> Arbiter["Optional Read-Only Arbiter (--dual-brain)"]
-    Arbiter --> Out["Final Report + SSE Cockpit / JSONL Session"]
-    Out -. "Offline CoW Dreaming" .-> Prefix
+flowchart TD
+    subgraph L1["Layer 1 · Frozen Prefix & Guard"]
+        P["Frozen Turn-0 Prefix<br/>Prompt + AGENTS.md<br/>Memory vN + Sorted Tools"] --> G["SHA-256 Prefix Guard<br/>(0 Drift Assertion)"]
+    end
+
+    subgraph L2["Layer 2 · Dual-Layer Agent Loop"]
+        L["Dual-Layer agentLoop<br/>60%/75% Pre-emptive Compaction<br/>3x Tool Breaker · Steering"] --> M["LLM Provider<br/>Chat / Responses / Mock"]
+        M -- "tool_calls" --> H["PreToolHook<br/>Fail-Closed HITL Gate"]
+        H -- "Allow" --> T["4 Hot Tools (safePath)<br/>+ Stdio MCP (2 → 20)"]
+        T --> O["UTF-8 Offload<br/>(>4KB → .tmp pointer)"]
+        O --> L
+        H -- "Deny" --> L
+    end
+
+    subgraph L3["Layer 3 · Verification, Serving & Memory"]
+        A["Optional Read-Only Arbiter<br/>(--dual-brain, tools: [])"] --> R["Final Report + SSE Cockpit<br/>Append-Only JSONL Session"]
+    end
+
+    G --> L
+    M -- "Final Draft" --> A
+    R -. "Offline CoW Dreaming" .-> P
 ```
 
 ---
@@ -131,9 +140,23 @@ mini-release-harness/
 - **Living Domain Specs** (read only the relevant domain on demand): [agent-runtime](./openspec/specs/agent-runtime/spec.md) · [release-tools](./openspec/specs/release-tools/spec.md) · [context-compaction](./openspec/specs/context-compaction/spec.md) · [mcp-lazy-loading](./openspec/specs/mcp-lazy-loading/spec.md) · [offline-dreaming](./openspec/specs/offline-dreaming/spec.md) · [http-sse-dashboard](./openspec/specs/http-sse-dashboard/spec.md) · [eval-harness](./openspec/specs/eval-harness/spec.md)
 - **Archived Change Deltas & Reports** (skip by default unless auditing history): [v1 Bootstrap](./openspec/changes/archive/2026-12-13-bootstrap-v1/proposal.md) · [v3 Server & Dashboard](./openspec/changes/archive/2026-12-27-v3-runtime-server-dashboard/proposal.md) · [v3 Plan B Design](./openspec/changes/archive/2026-12-27-v3-planb-preemptive-compaction-dual-routing/design.md) · [Plan B A/B/C Evaluation](./openspec/changes/archive/2026-12-27-v3-planb-preemptive-compaction-dual-routing/evaluation.md)
 
-### Security Redlines & Engineering Boundaries
+### Security Redlines
 
 - **Hard Security Invariants**: `.env`, `.tmp/`, `.memory/`, `sessions/`, and `evals/reports/` are git-ignored; API keys are `[REDACTED]` from errors and stripped by offline Dreaming; `safePath` (`realpathSync` + symlink skipping) blocks traversal/escape on reads and writes; `publish_release_draft` and write/unannotated MCP tools are Fail-Closed behind `PreToolHook`.
-- **Single-Node Memory vs. Distributed State**: Per-session steering locks and async HITL resolvers run in-process (`src/server.ts`); multi-node production should back HITL checkpoints and steering queues with Redis / PostgreSQL or durable workflow suspension (e.g., Temporal) plus Feishu / Slack approval cards.
-- **Local JSONL vs. Durable Storage**: Append-only `sessions/*.jsonl` and `.tmp/tool-outputs/*.log` keep local debugging transparent; scale-out deployments should stream session events to a database and offload artifacts to object storage (OSS / S3).
-- **Local Filesystem Sandbox vs. MicroVM Isolation**: Repository-level `safePath` and Git flag guards protect local workflows; untrusted code execution requires container / Firecracker MicroVM isolation. Next planned hardening: multi-repo contract drift collection and automated Dreaming poison alerts (`filteredUnsafeCount > 0`).
+
+---
+
+## Roadmap
+
+### ✅ Shipped (v1 → v3)
+
+- [x] **v1 Core Harness**: Dual-layer `agentLoop`, KV-Cache SHA-256 prefix guard, large-output offloading, `PreToolHook` Fail-Closed HITL, and 12-case isolated Git fixture Eval (Code `pass^k` + LLM-as-Judge + Grader negative tests).
+- [x] **v2 Context & Safety**: Stdio MCP lazy-loading (`2 → 20`), 6-element LLM iterative compaction, `safePath` symlink defense, offline CoW `Dreaming` (`Snapshot-per-Session`), 3x tool circuit breaker, and Turn-0 frozen `AGENTS.md`.
+- [x] **v3 Serving & Routing (OpenSpec-archived)**: Native `node:http` multi-session SSE server (`Last-Event-ID`, CSRF guards, async HITL) + zero-build bilingual cockpit; pluggable 60%/75% pre-emptive compaction; Phase-Aware Dual-Brain routing with controlled A/B/C 36-trial live benchmark (`80/80` tests).
+
+### 🔜 Next (Multi-Tenant Production Scale)
+
+- [ ] **Distributed Session Orchestration**: Replace single-node in-memory steering locks & HITL timers with Redis/Temporal durable execution for cross-instance suspend/resume.
+- [ ] **Scalable Storage**: Migrate local append-only JSONL & `.tmp/` offloads to PostgreSQL + object storage (OSS/S3) with pointer references.
+- [ ] **Isolated Execution Sandbox**: Run untrusted code/command tools inside MicroVM/container sandboxes instead of local workspace FS.
+- [ ] **CI Eval & Gateway Governance**: Multi-vendor Judge + `k=3` stability CI gate (`pass^3` variance tracking) and RBAC/AuthN for multi-user Feishu/Slack gateways.

@@ -13,18 +13,27 @@
 5. **阶段感知双脑路由、离线 Dreaming 与自动化 Eval**：可选 Probe + 零工具单轮 Arbiter 证据复核（`--dual-brain`）、带防投毒过滤的 CoW Snapshot-per-Session 离线 Dreaming，以及 12 条隔离 Git 仓库 Eval 套件（确定性 Code Grader `pass^k` + 4 项二元 LLM-as-Judge `pass@1` + Grader 负例单测）。
 
 ```mermaid
-flowchart LR
-    Prefix["Turn-0 冻结前缀: Prompt + AGENTS.md + 快照 vN + 字典序工具"] --> Guard["SHA-256 前缀守护"]
-    Guard --> Loop["双层 agentLoop (60%/75% 压缩 + 3 连败熔断 + Steering)"]
-    Loop --> Provider["Chat / Responses / Mock Provider"]
-    Provider -- "tool_calls" --> Hook["PreToolHook (Fail-Closed HITL)"]
-    Hook -- "放行" --> Tools["4 热层工具 (safePath) + Stdio MCP (2 → 20)"]
-    Tools --> Offload["UTF-8 落盘 (>4KB → .tmp/tool-outputs)"]
-    Offload --> Loop
-    Hook -- "拒绝" --> Loop
-    Provider -- "草稿" --> Arbiter["可选只读 Arbiter (--dual-brain)"]
-    Arbiter --> Out["最终报告 + SSE 控制台 / JSONL 会话"]
-    Out -. "离线 CoW Dreaming" .-> Prefix
+flowchart TD
+    subgraph L1["Layer 1 · 冻结前缀与守护"]
+        P["Turn-0 冻结前缀<br/>Prompt + AGENTS.md<br/>记忆快照 vN + 字典序工具"] --> G["SHA-256 前缀守护<br/>(零漂移断言)"]
+    end
+
+    subgraph L2["Layer 2 · 双层 Agent 循环"]
+        L["双层 agentLoop<br/>60%/75% 预热压缩<br/>3 连败熔断 · Steering"] --> M["LLM Provider<br/>Chat / Responses / Mock"]
+        M -- "tool_calls" --> H["PreToolHook<br/>Fail-Closed HITL 门禁"]
+        H -- "放行" --> T["4 热层工具 (safePath)<br/>+ Stdio MCP (2 → 20)"]
+        T --> O["UTF-8 大输出落盘<br/>(>4KB → .tmp 指针)"]
+        O --> L
+        H -- "拒绝" --> L
+    end
+
+    subgraph L3["Layer 3 · 复核、服务与离线记忆"]
+        A["可选只读 Arbiter<br/>(--dual-brain, tools: [])"] --> R["最终报告 + SSE 控制台<br/>Append-Only JSONL 会话"]
+    end
+
+    G --> L
+    M -- "最终草稿" --> A
+    R -. "离线 CoW Dreaming" .-> P
 ```
 
 ---
@@ -131,9 +140,23 @@ mini-release-harness/
 - **活体领域规范**（新会话按需只读对应域）：[agent-runtime](./openspec/specs/agent-runtime/spec.md) · [release-tools](./openspec/specs/release-tools/spec.md) · [context-compaction](./openspec/specs/context-compaction/spec.md) · [mcp-lazy-loading](./openspec/specs/mcp-lazy-loading/spec.md) · [offline-dreaming](./openspec/specs/offline-dreaming/spec.md) · [http-sse-dashboard](./openspec/specs/http-sse-dashboard/spec.md) · [eval-harness](./openspec/specs/eval-harness/spec.md)
 - **归档变更与实测报告**（日常默认不读，审计历史时查阅）：[v1 初始架构](./openspec/changes/archive/2026-12-13-bootstrap-v1/proposal.md) · [v3 服务端与控制台](./openspec/changes/archive/2026-12-27-v3-runtime-server-dashboard/proposal.md) · [v3 Plan B 设计](./openspec/changes/archive/2026-12-27-v3-planb-preemptive-compaction-dual-routing/design.md) · [Plan B A/B/C 实测报告](./openspec/changes/archive/2026-12-27-v3-planb-preemptive-compaction-dual-routing/evaluation.md)
 
-### 安全红线与工程边界
+### 安全红线
 
 - **不可违背的安全不变量**：`.env`、`.tmp/`、`.memory/`、`sessions/` 与 `evals/reports/` 均已 git-ignore；真实 API Key 在报错中强制 `[REDACTED]` 且被离线 Dreaming 过滤；`safePath`（`realpathSync` + 跳过软链接）阻断读写路径穿越与软链接逃逸；`publish_release_draft` 与写/无注解 MCP 工具强制受 `PreToolHook` Fail-Closed 门禁拦截。
-- **单机内存并发 vs. 分布式状态**：当前单会话 Steering 锁与异步 HITL 等待器驻留于单进程内存（`src/server.ts`）；多实例生产部署需接入 Redis / PostgreSQL 或持久化工作流挂起（如 Temporal）并联动飞书 / Slack 审批卡片。
-- **本地 JSONL vs. 持久化存储**：`sessions/*.jsonl` 与 `.tmp/tool-outputs/*.log` 便于本地排障与零依赖复现；规模化生产应将事件流写入数据库，大日志落盘转存对象存储（OSS / S3）。
-- **本地文件系统沙箱 vs. MicroVM 隔离**：仓库级 `safePath` 与 Git 参数校验覆盖本地工作流风险；执行不可信代码需下沉至容器或 Firecracker MicroVM 隔离。后续计划加固：在 `collect_release_context` 中支持关联多仓契约漂移并行采集，并在离线 Dreaming 触发 `filteredUnsafeCount > 0` 时发送防投毒安全告警。
+
+---
+
+## 演进路线（Roadmap）
+
+### ✅ 已交付（v1 → v3）
+
+- [x] **v1 核心 Harness**：双层 `agentLoop`、KV-Cache SHA-256 前缀守护、大输出落盘、`PreToolHook` Fail-Closed HITL 门禁，以及 12 条隔离 Git 仓库 Eval（Code `pass^k` + LLM-as-Judge + Grader 负例单测）。
+- [x] **v2 上下文与安全**：Stdio MCP 懒加载（`2 → 20`）、6 要素 LLM 增量压缩、`safePath` 防软链接逃逸、离线 CoW `Dreaming`（`Snapshot-per-Session`）、3 连败工具熔断器与 Turn-0 冻结 `AGENTS.md`。
+- [x] **v3 服务化与双脑路由（OpenSpec 已归档）**：原生 `node:http` 多会话 SSE 服务端（`Last-Event-ID`、CSRF 防护、异步 HITL）+ 零构建双语控制台；可插拔 60%/75% 预热压缩；阶段感知双脑路由及控制变量 A/B/C 36 次实测基准（`80/80` 测试全过）。
+
+### 🔜 下一步（多租户生产演进）
+
+- [ ] **分布式会话编排**：用 Redis / Temporal 持久化执行替换单机内存 Steering 锁与 HITL 定时器，支持跨实例挂起与恢复。
+- [ ] **可扩展存储**：将本地 append-only JSONL 与 `.tmp/` 落盘迁移至 PostgreSQL + 对象存储（OSS / S3）指针引用。
+- [ ] **隔离执行沙箱**：将不可信代码/命令工具运行于 MicroVM / 容器沙箱中，而非直接操作本地工作区文件系统。
+- [ ] **CI 评测与网关治理**：引入多厂商 Judge + `k=3` 稳定性 CI 门禁（`pass^3` 方差追踪）以及面向多用户飞书 / Slack 网关的 RBAC / AuthN。
