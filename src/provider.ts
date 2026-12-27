@@ -229,6 +229,18 @@ export function makeUsage(o: Partial<UsageStats> = {}): UsageStats {
   return { promptTokens, completionTokens, totalTokens: o.totalTokens ?? promptTokens + completionTokens, cachedTokens, cacheMissTokens: o.cacheMissTokens ?? Math.max(0, promptTokens - cachedTokens) };
 }
 
+export function sumUsage(...items: UsageStats[]): UsageStats {
+  const total = makeUsage({ promptTokens: 0, completionTokens: 0 });
+  for (const usage of items) {
+    for (const key of Object.keys(total) as (keyof UsageStats)[]) total[key] += usage[key];
+  }
+  return total;
+}
+
+export function cacheRate(usage: UsageStats): number {
+  return usage.promptTokens > 0 ? usage.cachedTokens / usage.promptTokens : 0;
+}
+
 // 确定性脚本回放桩：供单测与 --mock Eval 零费用运行，并用 structuredClone 冻结每轮入参快照，防止后续 push 污染历史断言
 export class MockReplayProvider implements LLMProvider {
   readonly calls: ProviderRequest[] = [];

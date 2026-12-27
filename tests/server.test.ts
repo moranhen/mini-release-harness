@@ -1304,6 +1304,7 @@ describe("server.ts — Native HTTP/SSE Multi-Session Server, Async HITL & Obser
       script.runInContext(sandbox);
 
       const hooks = mockWindow.__harnessDashboard as {
+        summarizeSseEvent: (event: Record<string, unknown>) => string;
         renderSafeMarkdown: (md: string) => string;
         isLegacySession: (s: Record<string, unknown>) => boolean;
         setCurrentPrefixHash: (h: string | null) => void;
@@ -1312,6 +1313,9 @@ describe("server.ts — Native HTTP/SSE Multi-Session Server, Async HITL & Obser
       assert.equal(typeof hooks?.renderSafeMarkdown, "function");
       assert.equal(typeof hooks?.isLegacySession, "function");
       assert.equal(typeof hooks?.setServerWorkspaceRoot, "function");
+      assert.match(html, /const eventTypes = \[[^\]]*"phase_route"/);
+      assert.equal(hooks.summarizeSseEvent({ type: "phase_route", probeModel: "probe", arbiterModel: "strong",
+        status: "applied", arbiterLatencyMs: 42, arbiterUsage: { totalTokens: 123 } }), "probe → strong · 已采用 · 42ms · 123 tok");
 
       // 1. XSS defense & attribute integrity tests: <script>, <img onerror>, javascript:/data: links, code-in-URL breakout, emphasis-vs-href/target="_blank"
       const xssInput = [

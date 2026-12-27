@@ -1,16 +1,17 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { getEventListeners } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, describe, it } from "node:test";
 import { setImmediate as nextTick } from "node:timers/promises";
 import { z } from "zod";
-import { createArbiter } from "../src/arbiter.js";
+import { createArbiter, GroundingEvidence } from "../src/arbiter.js";
 import { createLlmIterativeCompactor, estimateTokens, PreemptiveCompaction } from "../src/context.js";
 import { agentLoop } from "../src/loop.js";
-import { makeUsage, MockReplayProvider } from "../src/provider.js";
-import { SessionStore } from "../src/session.js";
+import { makeUsage, MockReplayProvider, OpenAICompatibleProvider, OpenAIResponsesProvider } from "../src/provider.js";
+import { estimateSessionCostUsd, SessionStore } from "../src/session.js";
 import type { AgentMessage, LLMProvider, ProviderResponse, ToolDef } from "../src/types.js";
 
 const root = mkdtempSync(path.join(tmpdir(), "planb-"));
@@ -322,9 +323,10 @@ describe("Phase-aware routing", () => {
 
   it("cancels an unresponsive Arbiter immediately on parent abort", async () => {
     const parent = new AbortController();
+    const session = new SessionStore("abort-verification", root);
     let child!: AbortSignal;
     const result = await agentLoop({
-      ...common, signal: parent.signal, provider: new MockReplayProvider([call(), answer("draft")]),
+      ...common, session, signal: parent.signal, provider: new MockReplayProvider([call(), answer("draft")]),
       arbiter: { provider: { complete: ({ signal }) => {
         child = signal!;
         queueMicrotask(() => parent.abort());
@@ -333,16 +335,199 @@ describe("Phase-aware routing", () => {
     });
     assert.ok(child.aborted);
     assert.equal(result.stopReason, "aborted");
-    assert.equal(result.phaseRoute?.status, "fallback");
-    assert.equal(result.finalText, "draft");
+    assert.equal(result.phaseRoute?.status, "aborted");
+    assert.equal(result.finalText, "");
+    assert.equal(session.loadMessages().at(-1)?.role, "tool");
+    assert.equal(session.getEvents().find(e => e.type === "phase_route")?.status, "aborted");
   });
 
   it("scopes credentials to the configured endpoint and respects model overrides", () => {
     const env = { LLM_BASE_URL: "https://probe.example", LLM_API_KEY: "test-only",
       JUDGE_BASE_URL: "https://judge.example", JUDGE_MODEL: "gpt-test", JUDGE_API_KEY: "placeholder" };
-    assert.equal(createArbiter(false, undefined, env).model, "gpt-6.2-sol");
+    assert.equal(createArbiter(false, undefined, env).model, "deepseek-reasoner");
+    assert.ok(createArbiter(false, "gpt-example", env).provider instanceof OpenAICompatibleProvider);
+    const judge = { ...env, ARBITER_BASE_URL: "https://judge.example///", JUDGE_API_FORMAT: "responses", ARBITER_MODEL: "custom" };
+    assert.ok(createArbiter(false, undefined, judge).provider instanceof OpenAIResponsesProvider);
+    assert.equal(createArbiter(false, undefined, judge).model, "custom");
+    assert.ok(createArbiter(false, "override", { ...judge, ARBITER_API_FORMAT: "chat_completions" }).provider instanceof OpenAICompatibleProvider);
+    assert.ok(createArbiter(false, undefined, { ...env, LLM_API_FORMAT: "responses" }).provider instanceof OpenAIResponsesProvider);
+    assert.throws(() => createArbiter(false, undefined, { ...env, ARBITER_BASE_URL: "invalid" }), /Invalid Arbiter endpoint/);
+    assert.throws(() => createArbiter(false, undefined, { ...env, ARBITER_BASE_URL: "///" }), /Invalid Arbiter endpoint/);
+    assert.equal(createArbiter(false, "override", judge).provider.model, "override");
     assert.equal(createArbiter(false, "deepseek-reasoner", env).provider.model, "deepseek-reasoner");
     assert.throws(() => createArbiter(false, undefined, { ...env, ARBITER_BASE_URL: "https://other.example" }), /ARBITER_API_KEY/);
     assert.equal(createArbiter(true, undefined, {}).model, "mock-arbiter");
+  });
+});
+
+describe("Plan B adversarial regressions", () => {
+  it("enables routing with --arbiter-model alone in both CLIs and reports phase metrics", () => {
+    const cwd = mkdtempSync(path.join(root, "cli-"));
+    for (const file of ["skills", "evals/cases.json", "evals/fixtures/pr-01-null-deref"]) {
+      cpSync(file, path.join(cwd, file), { recursive: true });
+    }
+    const run = (script: string, args: string[]) => execFileSync(process.execPath,
+      ["--import", import.meta.resolve("tsx"), path.resolve(script), "--mock", "--arbiter-model", "test", ...args],
+      { cwd, encoding: "utf8" });
+    assert.match(run("src/cli.ts", ["warroom", "--deny-hitl"]), /mock-arbiter applied/);
+    const output = run("evals/run-eval.ts", ["--case", "pr-01", "--k", "1"]);
+    assert.match(output, /1\/1 .* triggered, 1 applied/);
+    const report = readFileSync(path.join(cwd, output.match(/Report written to (.*)/)![1]!), "utf8");
+    assert.match(report, /Probe KV-Cache Hit Rate/);
+    assert.match(report, /Probe \/ Arbiter Tokens \(total\) \| \d+ \/ 120/);
+  });
+
+  it("marks truncated, offloaded and omitted reads, with Unicode-safe request and draft bounds", async () => {
+    const evidence = new GroundingEvidence("a" + "😀".repeat(9000));
+    const observe = (file: string, output: string, offloaded = false) =>
+      evidence.record({ id: file, name: "read_file", arguments: JSON.stringify({ path: file }) }, output, true, offloaded);
+    observe("src/offloaded.ts", "visible preview", true);
+    observe("src/huge.ts", "x".repeat(40_000));
+    observe("src/late.ts", "late evidence");
+    const arbiter = new MockReplayProvider([answer("verified")]);
+    await evidence.verify({ provider: arbiter }, "probe", answer("d" + "😀".repeat(20000)).message);
+    const request = arbiter.calls[0]!;
+    const payload = JSON.parse(request.messages[0]!.content!);
+    assert.deepEqual(payload.omittedEvidence, ["offloaded", "huge", "late"].map(file => ({
+      name: "read_file", arguments: JSON.stringify({ path: "src/" + file + ".ts" }),
+      reason: file === "late" ? "budget_exceeded" : "truncated",
+    })));
+    assert.equal(payload.evidence.join("").length, 32_000);
+    for (const field of ["request", "draft"]) {
+      assert.ok(payload[field].length <= (field === "request" ? 8_000 : 16_000));
+      assert.match(payload[field], /\.\.\.\[truncated\]$/);
+      assert.equal(Buffer.from(payload[field]).toString(), payload[field]);
+    }
+    assert.match(request.systemPrompt, /Do not delete claims traceable/);
+  });
+
+  it("replaces a stale early split after a context jump and keeps the latest turn within budget", async () => {
+    const messages = history();
+    const scheduler = new PreemptiveCompaction({});
+    let calls = 0;
+    const config = { ...options, compactor: () => { calls++; return "early"; } };
+    await scheduler.beforeCall(messages, config);
+    messages.push({ role: "assistant", content: "a".repeat(3500) }, { role: "user", content: "last question" });
+    assert.ok(estimateTokens(messages) > 1100);
+    const result = await scheduler.beforeCall(messages, config);
+    assert.equal(result.mode, "standard");
+    assert.equal(result.droppedCount, messages.length - 1);
+    assert.ok(estimateTokens(result.messages) < 750);
+    assert.match(result.messages.at(-1)!.content!, /last question$/);
+    assert.equal(calls, 1);
+  });
+
+  it("rejects blank wrapped summaries and preserves offload pointers in deterministic fallback", async () => {
+    const scheduler = new PreemptiveCompaction({});
+    const config = { ...options, compactor: () => "<compacted_context>   </compacted_context>" };
+    const messages = history();
+    await scheduler.beforeCall(messages, config);
+    messages.push({ role: "assistant", content: "x".repeat(600) });
+    const result = await scheduler.beforeCall(messages, config);
+    assert.equal(result.mode, "standard");
+    assert.match(result.summary, /deterministic-fallback/);
+    assert.ok(result.summary.includes(pointer));
+  });
+
+  it("keeps mid-batch steering and the skipped sibling paired through a prewarmed swap", async () => {
+    const batch = call();
+    batch.message.tool_calls!.push({ ...batch.message.tool_calls![0]!, id: "second" });
+    const provider = new MockReplayProvider([batch, answer("done")]);
+    const session = new SessionStore("steer-swap", root);
+    for (const message of history()) session.append({ type: "message", message });
+    let executions = 0;
+    await agentLoop({
+      ...common, ...options, provider, session, preemptiveCompaction: { enabled: true },
+      tools: [{ ...read, execute: () => { executions++; return "x".repeat(650); } }],
+      compactor: () => "summary", dequeueSteering: () => "change direction",
+    });
+    assert.equal(executions, 1);
+    const messages = provider.calls[1]!.messages;
+    assert.equal(session.getEvents().find(e => e.type === "compaction")?.mode, "preemptive-swap");
+    assert.deepEqual(messages.slice(-4).map(m => m.role), ["assistant", "tool", "tool", "user"]);
+    assert.equal(messages.at(-2)!.tool_call_id, "second");
+    assert.ok(messages.at(-2)!.synthetic);
+    assert.equal(messages.at(-1)!.content, "change direction");
+  });
+
+  it("separates Probe cache, usage and estimated costs across multiple verified follow-ups", async () => {
+    const provider = new MockReplayProvider([call(), answer("draft"), call(), answer("draft2"), answer("question?")]);
+    const arbiter = new MockReplayProvider([answer("verified"), answer("verified2")]);
+    const followUps = ["second", "third"];
+    const session = new SessionStore("follow-up-usage", root);
+    const result = await agentLoop({ ...common, provider, session, initialPrompt: "first",
+      arbiter: { provider: arbiter }, dequeueFollowUp: () => followUps.shift() });
+    assert.deepEqual(result.phaseRoutes.map(route => route.status), ["applied", "applied", "skipped_no_evidence"]);
+    assert.equal(result.phaseRoute, result.phaseRoutes.at(-1));
+    const metrics = new SessionStore("follow-up-usage", root).getMetrics();
+    for (const data of [result, metrics]) {
+      assert.equal(data.probeUsage.totalTokens, 600);
+      assert.equal(data.arbiterUsage.totalTokens, 240);
+      assert.equal(data.probeCacheHitRate, 100 / 500);
+    }
+    assert.equal(result.usage.totalTokens, 840);
+    assert.equal(metrics.totalTokens, 840);
+    assert.equal(result.cacheHitRate, 100 / 700);
+    assert.equal(metrics.kvCacheHitRate, result.cacheHitRate);
+    assert.equal(metrics.estimatedCostScope, "probe_only");
+    assert.equal(metrics.estimatedCostUsd, estimateSessionCostUsd(500, 100, 100));
+  });
+
+  it("sends the HITL decision only when independent read evidence triggered verification", async () => {
+    const denied = call("publish_release_draft");
+    const publish = { ...read, highRisk: true, name: "publish_release_draft" };
+    const arbiter = new MockReplayProvider([answer("blocked")]);
+    for (const withRead of [false, true]) {
+      const provider = new MockReplayProvider([...(withRead ? [call()] : []), denied, answer("draft")]);
+      await agentLoop({ ...common, tools: [read, publish], provider, arbiter: { provider: arbiter },
+        preToolHook: ({ highRisk }) => highRisk ? { allow: false, reason: "operator denied" } : { allow: true } });
+      assert.equal(arbiter.calls.length, Number(withRead));
+    }
+    const payload = JSON.parse(arbiter.calls[0]!.messages[0]!.content!);
+    assert.deepEqual(payload.denials, [{ name: "publish_release_draft", reason: "operator denied" }]);
+  });
+
+  it("skips skill-only reads and allows custom read-only evidence with clean historical prompts", async () => {
+    const skill = call();
+    skill.message.tool_calls![0]!.arguments = JSON.stringify({ path: "./skills/pr-review.md" });
+    const arbiter = new MockReplayProvider([answer("verified")]);
+    const messages: AgentMessage[] = [{ role: "user", content:
+      '<compacted_context iteration="1">old</compacted_context>\nreview\n<runtime_metadata>private</runtime_metadata>' }];
+    for (const custom of [false, true]) {
+      const provider = new MockReplayProvider([skill, ...(custom ? [call("inspect_diff")] : []), answer("draft")]);
+      await agentLoop({ ...common, provider, messages, arbiter: { provider: arbiter },
+        tools: [read, { ...read, name: "inspect_diff", readOnly: true }] });
+      assert.equal(arbiter.calls.length, Number(custom));
+    }
+    const payload = JSON.parse(arbiter.calls[0]!.messages[0]!.content!);
+    assert.equal(payload.request, "review");
+    assert.ok(payload.evidence.some((entry: string) => entry.includes("inspect_diff")));
+  });
+
+  it("honors abort at the Probe response and onTurn boundaries without persisting the draft", async () => {
+    for (const atProvider of [true, false]) {
+      const parent = new AbortController();
+      const session = new SessionStore("abort-probe-" + atProvider, root);
+      const arbiter = new MockReplayProvider([]);
+      const provider = new MockReplayProvider([call(), () => {
+        if (atProvider) parent.abort();
+        return answer("unverified");
+      }]);
+      const result = await agentLoop({ ...common, session, signal: parent.signal, provider, arbiter: { provider: arbiter },
+        onTurn: ({ turn }) => { if (!atProvider && turn === 2) parent.abort(); } });
+      assert.equal(result.stopReason, "aborted");
+      assert.equal(arbiter.calls.length, 0);
+      assert.equal(session.loadMessages().at(-1)?.role, "tool");
+      assert.equal(result.phaseRoutes.length, 0);
+    }
+  });
+
+  it("honors cancellation after legacy compaction before contacting the Probe", async () => {
+    const parent = new AbortController();
+    const provider = new MockReplayProvider([]);
+    const result = await agentLoop({ ...common, provider, signal: parent.signal, messages: history(), contextWindowTokens: 500,
+      compactor: () => { parent.abort(); return "unused"; } });
+    assert.equal(result.stopReason, "aborted");
+    assert.equal(provider.calls.length, 0);
   });
 });

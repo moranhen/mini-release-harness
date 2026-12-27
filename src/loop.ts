@@ -5,6 +5,7 @@
  * - 核心不变量 2：任何工具报错/超时/HITL 拒绝均封装为 tool_result 回灌给模型自纠而不崩进程；steering 跳过工具时必须补齐 synthetic tool_result。
  */
 import { GroundingEvidence } from "./arbiter.js";
+import { cacheRate, sumUsage } from "./provider.js";
 import { buildUserMessageWithMetadata, canonicalizeTools, computePrefixHash, PrefixDriftError, PreemptiveCompaction, sortKeysDeep, transformContextAsync, truncateAndOffload, type CompactionSummarizer } from "./context.js";
 import type { SessionStore } from "./session.js";
 import type { AgentMessage, ArbiterConfig, LLMProvider, LoopResult, PhaseRoute, PreemptiveCompactionConfig, PreToolHook, ToolCall, ToolContext, ToolDef, UsageStats } from "./types.js";
@@ -68,7 +69,7 @@ export function canonicalizeToolArgs(rawArgs: string): string {
 }
 
 // 单次工具执行沙箱：所有预期内失败（未知工具、JSON/Zod 校验失败、HITL 拒绝、执行抛错、超时）一律转为字符串回灌为 tool_result，让模型自我修复而不崩溃整条会话
-async function runTool(call: ToolCall, toolMap: Map<string, ToolDef>, ctx: ToolContext, timeoutMs: number, hook?: PreToolHook, session?: SessionStore, collectEvidence = false): Promise<ToolExecutionResult> {
+async function runTool(call: ToolCall, toolMap: Map<string, ToolDef>, ctx: ToolContext, timeoutMs: number, hook?: PreToolHook, session?: SessionStore, evidence?: GroundingEvidence): Promise<ToolExecutionResult> {
   const tool = toolMap.get(call.name);
   if (!tool) {
     const output = `Error: Unknown tool "${call.name}".`;
@@ -86,10 +87,11 @@ async function runTool(call: ToolCall, toolMap: Map<string, ToolDef>, ctx: ToolC
     return { ok: false, output, errorReason: output };
   }
   // PreToolHook 安全门禁：在参数通过 Zod 校验后、真正执行副作用前计算静态+动态风险标记并拦截高危工具，被拒时写入 tool_intercepted 审计事件并回灌原因
-  const highRisk = Boolean((hook || collectEvidence) && (tool.highRisk || tool.isHighRisk?.(parsed.data)));
+  const highRisk = Boolean((hook || evidence) && (tool.highRisk || tool.isHighRisk?.(parsed.data)));
   if (hook) {
     const decision = await hook({ id: call.id, name: call.name, args: parsed.data, tool, highRisk }, ctx);
     if (!decision.allow) {
+      evidence?.denials.push({ name: call.name, reason: decision.reason });
       session?.append({ type: "tool_intercepted", toolCallId: call.id, toolName: call.name, reason: decision.reason });
       const output = `Tool "${call.name}" blocked by PreToolHook: ${decision.reason}`;
       return { ok: false, output, errorReason: output };
@@ -118,14 +120,16 @@ async function runLoop(opts: AgentLoopOptions, scheduler?: PreemptiveCompaction)
   let messages: AgentMessage[] = opts.session ? opts.session.loadMessages() : [...(opts.messages ?? [])];
   const pushMsg = (message: AgentMessage) => { messages.push(message); opts.session?.append({ type: "message", message }); };
   if (opts.initialPrompt !== undefined) pushMsg(buildUserMessageWithMetadata(opts.initialPrompt, getMeta()));
-  let evidence = opts.arbiter ? new GroundingEvidence(opts.initialPrompt ?? [...messages].reverse().find(m => m.role === "user" && !m.synthetic)?.content ?? "") : undefined;
-  let phaseRoute: PhaseRoute | undefined;
+  const historyPrompt = () => [...messages].reverse().find(m => m.role === "user" && !m.synthetic)?.content
+    ?.replace(/<(runtime_metadata|compacted_context)\b[^>]*>[\s\S]*?<\/\1>/gi, "").trim() ?? "";
+  let evidence = opts.arbiter ? new GroundingEvidence(opts.initialPrompt ?? historyPrompt()) : undefined;
+  const phaseRoutes: PhaseRoute[] = [];
 
   // 若从已有会话恢复，沿用首轮记录的 baselineHash，跨重启依然能捕获前缀漂移
   let baselineHash = opts.session?.getBaselinePrefixHash(), lastHash = baselineHash ?? "", turns = 0;
   let lastFailureKey: string | null = null, consecutiveFailures = 0;
   let stopReason: LoopResult["stopReason"] = "completed";
-  const usage: UsageStats = { promptTokens: 0, completionTokens: 0, totalTokens: 0, cachedTokens: 0, cacheMissTokens: 0 };
+  let probeUsage = sumUsage(), arbiterUsage = sumUsage();
 
   outer: while (true) {
     // 内循环：单次用户指令的 LLM <-> Tool 闭环，受 maxTurns 与 AbortSignal 双重熔断保护
@@ -153,7 +157,7 @@ async function runLoop(opts: AgentLoopOptions, scheduler?: PreemptiveCompaction)
         signal: opts.signal,
       };
       const comp = scheduler ? await scheduler.beforeCall(messages, contextOptions) : await transformContextAsync(messages, contextOptions);
-      if (scheduler && opts.signal?.aborted) { stopReason = "aborted"; break outer; }
+      if (opts.signal?.aborted) { stopReason = "aborted"; break outer; }
       if (comp.compacted) {
         messages = comp.messages;
         const { compacted, ...checkpoint } = comp;
@@ -163,21 +167,23 @@ async function runLoop(opts: AgentLoopOptions, scheduler?: PreemptiveCompaction)
       let res;
       try { res = await opts.provider.complete({ systemPrompt: sysPrompt, messages, tools: wireTools, signal: opts.signal }); }
       catch (err) { if (opts.signal?.aborted) { stopReason = "aborted"; break outer; } throw err; }
+      if (opts.signal?.aborted) { stopReason = "aborted"; break outer; }
       const latencyMs = Math.max(0, Math.round(performance.now() - turnStartedAt));
-      for (const k of Object.keys(usage) as (keyof UsageStats)[]) usage[k] += res.usage[k];
+      probeUsage = sumUsage(probeUsage, res.usage);
       opts.session?.append({ type: "usage", turn: turns, usage: res.usage, prefixHash: lastHash });
       opts.onTurn?.({ turn: turns, usage: res.usage, prefixHash: lastHash, latencyMs });
+      if (opts.signal?.aborted) { stopReason = "aborted"; break outer; }
       const toolCalls = res.message.tool_calls;
       if (!toolCalls?.length) {
-        if (opts.arbiter && evidence && !opts.signal?.aborted) {
+        if (opts.arbiter && evidence) {
           const verified = await evidence.verify(opts.arbiter, opts.provider.model ?? "probe", res.message, opts.signal);
-          phaseRoute = verified.route;
-          if (phaseRoute.arbiterUsage) {
-            for (const k of Object.keys(usage) as (keyof UsageStats)[]) usage[k] += phaseRoute.arbiterUsage[k];
-          }
-          opts.session?.append(phaseRoute);
-          pushMsg(verified.message);
+          const { route } = verified;
+          if (opts.signal?.aborted) route.status = "aborted";
+          phaseRoutes.push(route);
+          if (route.arbiterUsage) arbiterUsage = sumUsage(arbiterUsage, route.arbiterUsage);
+          opts.session?.append(route);
           if (opts.signal?.aborted) { stopReason = "aborted"; break outer; }
+          pushMsg(verified.message);
         } else pushMsg(res.message);
         break;
       }
@@ -191,12 +197,12 @@ async function runLoop(opts: AgentLoopOptions, scheduler?: PreemptiveCompaction)
         // 关键防坑：一旦用户插话（steering），必须跳过后续工具但仍为每个被跳过的 tool_call 补写 synthetic tool_result；否则下轮请求因存在孤儿 tool_call 直接触发 OpenAI/DeepSeek/Anthropic HTTP 400
         if (steering) { pushMsg({ role: "tool", tool_call_id: call.id, name: call.name, content: "Skipped due to user steering", synthetic: true }); continue; }
         if (opts.signal?.aborted) { pushMsg({ role: "tool", tool_call_id: call.id, name: call.name, content: "Skipped due to abort", synthetic: true }); stopReason = "aborted"; continue; }
-        const toolRes = await runTool(call, toolMap, { cwd, sessionId, signal: opts.signal }, toolTimeoutMs, opts.preToolHook, opts.session, !!evidence);
+        const toolRes = await runTool(call, toolMap, { cwd, sessionId, signal: opts.signal }, toolTimeoutMs, opts.preToolHook, opts.session, evidence);
         const offloaded = truncateAndOffload(toolRes.output, { maxBytes: opts.offloadMaxBytes, offloadDir: opts.offloadDir, cwd, id: `${sessionId}-t${turns}-${call.id}` });
         pushMsg({ role: "tool", tool_call_id: call.id, name: call.name, content: offloaded.text });
         if (opts.signal?.aborted) { stopReason = "aborted"; continue; }
         if (toolRes.ok) {
-          if (!toolRes.highRisk) evidence?.record(call, offloaded.text);
+          if (!toolRes.highRisk) evidence?.record(call, offloaded.text, toolMap.get(call.name)?.readOnly, offloaded.offloaded);
           lastFailureKey = null;
           consecutiveFailures = 0;
         } else if (maxConsecutiveToolFailures > 0) {
@@ -261,6 +267,10 @@ async function runLoop(opts: AgentLoopOptions, scheduler?: PreemptiveCompaction)
     if (opts.arbiter) evidence = new GroundingEvidence(followUp);
   }
 
-  const finalText = [...messages].reverse().find((m) => m.role === "assistant" && m.content)?.content ?? "";
-  return { finalText, messages, turns, usage, cacheHitRate: usage.promptTokens > 0 ? usage.cachedTokens / usage.promptTokens : 0, stopReason, prefixHash: lastHash, ...(phaseRoute && { phaseRoute }) };
+  const finalText = stopReason === "aborted" ? "" : [...messages].reverse().find(m => m.role === "assistant" && m.content)?.content ?? "";
+  const usage = sumUsage(probeUsage, arbiterUsage);
+  return {
+    finalText, messages, turns, usage, cacheHitRate: cacheRate(usage), stopReason, prefixHash: lastHash,
+    probeUsage, probeCacheHitRate: cacheRate(probeUsage), arbiterUsage, phaseRoutes, phaseRoute: phaseRoutes.at(-1),
+  };
 }

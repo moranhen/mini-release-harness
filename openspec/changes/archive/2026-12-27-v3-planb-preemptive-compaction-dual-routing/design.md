@@ -12,3 +12,10 @@ Probe retains the original static prompt, tools, steering and HITL gate. Only su
 
 ### 3. Design for deletion
 Each option is independent. Removing both restores the original execution path. The CLI and evaluation runner share provider selection and keep credentials scoped to their configured endpoint. Routing audit events account for Arbiter tokens separately from Probe turns. The evaluation runner reports combined agent usage and elapsed time excluding grading, retaining the existing four-item Judge and Code Grader.
+
+### 4. Review safeguards
+Treat the prewarmed result as a candidate. If it is empty, stale, or still at the high threshold, recompute the whole-block boundary and summarize deterministically. An oversized protected tail can still exceed the target. This preserves user instructions and tool pair integrity.
+
+Only successful workspace reads trigger verification. Tool definitions can opt in with `readOnly`, subject to the same high-risk exclusion. The request retains supporting SOP excerpts, hook denials and a list of truncated or omitted calls. Truncation markers preserve UTF-16 surrogate pairs. Cancellation has its own route status and never commits a pending answer.
+
+Per-phase usage is additive across follow-ups. The cache ratio uses summed prompt counts, and the legacy estimate covers Probe tokens only. The default Arbiter uses `deepseek-reasoner` on the Probe endpoint. Protocol and credentials inherit only from a matching endpoint, with explicit Arbiter settings first.

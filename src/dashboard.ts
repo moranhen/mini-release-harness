@@ -1191,6 +1191,7 @@ export function renderDashboardHtml(opts: DashboardRenderOptions = {}): string {
     message: "消息事件 · message",
     usage: "Token 用量 · usage",
     turn_metrics: "单轮指标 · turn_metrics",
+    phase_route: "证据复核 · phase_route",
     compaction: "整块压缩 · compaction",
     prefix_drift: "前缀变化 · prefix_drift",
     tool_intercepted: "工具拦截 · tool_intercepted",
@@ -1434,6 +1435,7 @@ export function renderDashboardHtml(opts: DashboardRenderOptions = {}): string {
   if (typeof window !== "undefined") {
     window.__harnessDashboard = {
       esc,
+      summarizeSseEvent,
       renderSafeMarkdown,
       isLegacySession,
       setCurrentPrefixHash: (h) => { state.currentPrefixHash = h; },
@@ -1586,7 +1588,7 @@ export function renderDashboardHtml(opts: DashboardRenderOptions = {}): string {
 
     $("metricP95").textContent = ((m && m.p95LatencyMs) || 0) + " ms";
     $("metricTokens").textContent = "总计 " + String((m && m.totalTokens) || 0) + " tok";
-    $("metricCost").textContent = "$" + Number((m && m.estimatedCostUsd) || 0).toFixed(6);
+    $("metricCost").textContent = (m && m.arbiterUsage && m.arbiterUsage.totalTokens ? "仅 Probe " : "") + "$" + Number((m && m.estimatedCostUsd) || 0).toFixed(6);
 
     const hitlCount = ((m && m.hitlEvents) || []).filter((e) => e.type === "hitl_required").length;
     $("metricHitlCount").textContent = String(hitlCount);
@@ -1711,6 +1713,11 @@ export function renderDashboardHtml(opts: DashboardRenderOptions = {}): string {
       return "Turn " + ev.turn + " · prompt=" + (u.promptTokens || 0) + " cached=" + (u.cachedTokens || 0) + " (" + rate + "%)";
     }
     if (ev.type === "turn_metrics") return "Turn " + ev.turn + " · " + ev.latencyMs + "ms · prefix=" + String(ev.prefixHash || "").slice(0, 10);
+    if (ev.type === "phase_route") {
+      const status = { applied: "已采用", skipped_no_evidence: "无证据，跳过", fallback: "已回退", aborted: "已中止" };
+      return ev.probeModel + " → " + ev.arbiterModel + " · " + (status[ev.status] || ev.status)
+        + " · " + ev.arbiterLatencyMs + "ms" + (ev.arbiterUsage ? " · " + ev.arbiterUsage.totalTokens + " tok" : "");
+    }
     if (ev.type === "compaction") return "折叠 " + ev.droppedCount + " 条消息 · 压缩前≈" + ev.estimatedTokensBefore + " tok";
     if (ev.type === "prefix_drift") return "Turn " + ev.turn + " · " + String(ev.expectedHash || "").slice(0, 8) + " -> " + String(ev.actualHash || "").slice(0, 8);
     if (ev.type === "tool_intercepted") return ev.toolName + " 被拦截: " + ev.reason;
@@ -1971,7 +1978,7 @@ export function renderDashboardHtml(opts: DashboardRenderOptions = {}): string {
       renderHitlBanner();
     }
 
-    if (["usage", "turn_metrics", "prefix_drift", "compaction", "circuit_breaker", "hitl_required", "hitl_resolved", "run_completed", "run_error"].includes(ev.type)) {
+    if (["usage", "turn_metrics", "phase_route", "prefix_drift", "compaction", "circuit_breaker", "hitl_required", "hitl_resolved", "run_completed", "run_error"].includes(ev.type)) {
       scheduleRefresh();
     }
   }
@@ -2027,7 +2034,7 @@ export function renderDashboardHtml(opts: DashboardRenderOptions = {}): string {
     const eventTypes = [
       "session_meta", "message", "usage", "compaction", "prefix_drift",
       "tool_intercepted", "circuit_breaker", "hitl_required", "hitl_resolved",
-      "turn_metrics", "run_completed", "run_error",
+      "turn_metrics", "phase_route", "run_completed", "run_error",
     ];
     for (const t of eventTypes) {
       es.addEventListener(t, (msg) => {

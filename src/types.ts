@@ -33,6 +33,8 @@ export interface ToolDef<T = any> {
   description: string;
   parameters: z.ZodType<T>;
   inputSchema?: Record<string, unknown>;
+  /** Allows custom evidence sources to participate in grounding. High-risk calls are always excluded. */
+  readOnly?: boolean;
   // 高危写操作标记：触发 PreToolHook 的 HITL 门禁审批（如 publish_release_draft）
   highRisk?: boolean;
   // 动态风险判定：供元工具（如 call_mcp_tool）按入参实时判断目标操作是否高危，与静态 highRisk 取并集
@@ -51,7 +53,7 @@ export interface PhaseRoute {
   type: "phase_route";
   probeModel: string;
   arbiterModel: string;
-  status: "applied" | "skipped_no_evidence" | "fallback";
+  status: "applied" | "skipped_no_evidence" | "fallback" | "aborted";
   arbiterLatencyMs: number;
   arbiterUsage?: UsageStats;
 }
@@ -89,7 +91,14 @@ export interface SessionHitlRecord {
   args?: unknown;
 }
 
-export interface SessionMetrics {
+export interface PhaseUsage {
+  probeUsage: UsageStats;
+  probeCacheHitRate: number;
+  arbiterUsage: UsageStats;
+}
+
+export interface SessionMetrics extends PhaseUsage {
+  estimatedCostScope: "probe_only";
   prefixHash: string | null;
   baselinePrefixHash: string | null;
   prefixDriftCount: number;
@@ -136,7 +145,8 @@ export interface SessionSummary {
 export type PreToolDecision = { allow: true } | { allow: false; reason: string };
 export type PreToolHook = (call: { id: string; name: string; args: unknown; tool: ToolDef; highRisk: boolean }, ctx: ToolContext) => Promise<PreToolDecision> | PreToolDecision;
 
-export interface LoopResult {
+export interface LoopResult extends PhaseUsage {
+  phaseRoutes: PhaseRoute[];
   phaseRoute?: PhaseRoute;
   finalText: string;
   messages: AgentMessage[];

@@ -10,6 +10,11 @@ The legacy transform functions and unconfigured loop SHALL retain their strict g
 - **THEN** the scheduler SHALL compact one safe whole block with the configured summarizer or deterministic fallback
 - **AND** SHALL leave the history alone when no safe split is available.
 
+#### Scenario: A prewarmed prefix no longer frees enough space
+- **WHEN** the merged candidate still meets or exceeds the configured compact ratio, or the draft body is empty
+- **THEN** the scheduler SHALL discard the candidate and deterministically summarize at the current safe whole-block split without another network request
+- **AND** SHALL preserve atomic tool results, including skipped siblings and subsequent steering, even when the protected tail itself exceeds the budget.
+
 ## MODIFIED Requirements
 
 ### Requirement: Backward-Compatible High-Threshold Whole-Block Compaction

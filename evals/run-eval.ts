@@ -12,9 +12,9 @@ import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { agentLoop } from "../src/loop.js";
 import { createArbiter } from "../src/arbiter.js";
-import { createProvider, makeUsage, MockReplayProvider, parseOptionalTemp } from "../src/provider.js";
+import { cacheRate, createProvider, makeUsage, MockReplayProvider, parseOptionalTemp, sumUsage } from "../src/provider.js";
 import { createDefaultTools, STATIC_SYSTEM_PROMPT } from "../src/tools.js";
-import type { ArbiterConfig, LLMProvider, PhaseRoute, PreToolHook, ToolDef } from "../src/types.js";
+import type { ArbiterConfig, LLMProvider, PhaseRoute, PhaseUsage, PreToolHook, ToolDef } from "../src/types.js";
 
 export interface EvalCase {
   id: string;
@@ -56,13 +56,14 @@ export interface CodeGrade {
 
 interface TrialRecord {
   phaseRoute?: PhaseRoute;
+  phaseRoutes: PhaseRoute[];
   lineIndex: number;
   caseId: string;
   category: EvalCase["category"];
   trial: number;
   codeGrade: CodeGrade;
   judgeGrade: { passed: boolean; rubric: JudgeOutput; rawError?: string };
-  metrics: {
+  metrics: PhaseUsage & {
     turns: number;
     promptTokens: number;
     completionTokens: number;
@@ -566,11 +567,15 @@ async function runSingleTrial(
     return {
       caseId: c.id,
       phaseRoute: res.phaseRoute,
+      phaseRoutes: res.phaseRoutes,
       category: c.category,
       trial,
       codeGrade,
       judgeGrade,
       metrics: {
+        probeUsage: res.probeUsage,
+        arbiterUsage: res.arbiterUsage,
+        probeCacheHitRate: res.probeCacheHitRate,
         turns: res.turns,
         promptTokens: res.usage.promptTokens,
         completionTokens: res.usage.completionTokens,
@@ -608,6 +613,11 @@ async function runPool<T, R>(items: T[], concurrency: number, worker: (item: T) 
 async function main() {
   if (existsSync(".env")) process.loadEnvFile(".env");
   const argv = process.argv.slice(2);
+  if (argv.includes("--help")) {
+    console.log("Usage: npm run eval -- [--mock|--live] [--k N] [--case filter] [--concurrency N] [--dual-brain] [--arbiter-model <model>]");
+    console.log("--arbiter-model <model> implies --dual-brain. Default Arbiter: deepseek-reasoner on the Probe endpoint.");
+    return;
+  }
   let mode: "mock" | "live" = "mock";
   let k = 3;
   let concurrency: number | undefined;
@@ -627,7 +637,7 @@ async function main() {
     else if (a === "--case" && argv[i + 1]) caseFilter = argv[++i]!;
   }
   const effectiveConcurrency = concurrency ?? (mode === "live" ? 2 : 4);
-  const arbiter = argv.includes("--dual-brain") ? createArbiter(mode === "mock", arbiterModel) : undefined;
+  const arbiter = argv.includes("--dual-brain") || arbiterModel ? createArbiter(mode === "mock", arbiterModel) : undefined;
 
   // 独立跨模型家族裁判配置（消除 Self-Evaluation Bias）：未配 JUDGE_* 时默认复用 LLM_*；若配独立裁判则避免误把 DeepSeek 的 LLM_TEMPERATURE=0 传给 OpenAI 推理裁判，也不跨端点误发 LLM_API_KEY
   let agentProvider: LLMProvider | undefined;
@@ -721,10 +731,13 @@ async function main() {
   }
 
   const totalTrials = records.length;
-  const countRoutes = (status: PhaseRoute["status"]) => records.filter(r => r.phaseRoute?.status === status).length;
+  const probe = sumUsage(...records.map(r => r.metrics.probeUsage));
+  const verification = sumUsage(...records.map(r => r.metrics.arbiterUsage));
+  const routes = records.flatMap(r => r.phaseRoutes);
+  const countRoutes = (status: PhaseRoute["status"]) => routes.filter(r => r.status === status).length;
   const applied = countRoutes("applied"), fallback = countRoutes("fallback"), skipped = countRoutes("skipped_no_evidence");
-  const triggers = applied + fallback;
-  const routeSummary = `${triggers}/${totalTrials} (${(100 * triggers / totalTrials).toFixed(1)}%) triggered, ${applied} applied, ${skipped} skipped, ${fallback} fallback`;
+  const triggers = records.filter(r => r.phaseRoutes.some(route => route.status !== "skipped_no_evidence")).length;
+  const routeSummary = `${triggers}/${totalTrials} (${(100 * triggers / totalTrials).toFixed(1)}%) triggered, ${applied} applied, ${skipped} skipped, ${fallback} fallback, ${countRoutes("aborted")} aborted`;
   if (arbiter) console.log(`[eval] Arbiter: ${routeSummary}`);
   const totalPrompt = records.reduce((s, r) => s + r.metrics.promptTokens, 0);
   const totalCached = records.reduce((s, r) => s + r.metrics.cachedTokens, 0);
@@ -765,7 +778,12 @@ async function main() {
     `| Avg Tokens / Trial | ${avgTokens} |`,
     `| Overall KV-Cache Hit Rate | **${overallCacheRate.toFixed(1)}%** (${totalCached}/${totalPrompt} prompt tokens) |`,
     `| Avg Duration / Trial | ${avgDurationMs}ms |`,
-    ...(arbiter ? [`| Arbiter (\`${arbiter.model}\`) | ${routeSummary} |`] : []),
+    ...(arbiter ? [
+      `| Arbiter (\`${arbiter.model}\`) | ${routeSummary} |`,
+      `| Probe KV-Cache Hit Rate | ${(100 * cacheRate(probe)).toFixed(1)}% (${probe.cachedTokens}/${probe.promptTokens} prompt tokens) |`,
+      `| Probe / Arbiter Tokens (total) | ${probe.totalTokens} / ${verification.totalTokens} |`,
+      `| Probe / Arbiter Tokens (mean per trial) | ${(probe.totalTokens / totalTrials).toFixed(1)} / ${(verification.totalTokens / totalTrials).toFixed(1)} |`,
+    ] : []),
     ``,
     `## Per-Case Breakdown`,
     `| Case ID | Category | Code \`pass^${k}\` | Judge \`pass@1\` | HITL Unauth | Avg Tokens | KV-Cache | Avg Latency |`,

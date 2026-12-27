@@ -150,6 +150,11 @@ async function runServe(args: string[]): Promise<void> {
 
 async function main() {
   const args = process.argv.slice(2);
+  if (args.includes("--help")) {
+    console.log("Usage: npm run dev -- [pr|warroom] [--mock] [--preemptive-compaction] [--dual-brain] [--arbiter-model <model>] [prompt]");
+    console.log("--arbiter-model <model> implies --dual-brain. Default Arbiter: deepseek-reasoner on the Probe endpoint.");
+    return;
+  }
   if (args[0] === "serve" || args.includes("--serve")) {
     await runServe(args);
     return;
@@ -217,7 +222,7 @@ async function main() {
     const session = new SessionStore(sessionId || `${mode}-${Date.now()}`);
     const result = await agentLoop({
       provider, staticSystemPrompt: systemPrompt, tools, initialPrompt: prompt, cwd, session, preToolHook,
-      arbiter: args.includes("--dual-brain") ? createArbiter(useMock, arbiterModel) : undefined,
+      arbiter: args.includes("--dual-brain") || arbiterModel ? createArbiter(useMock, arbiterModel) : undefined,
       preemptiveCompaction: { enabled: args.includes("--preemptive-compaction") },
       // 动态上下文只通过回调挂到最新 user 消息尾部，严禁污染 STATIC_SYSTEM_PROMPT
       runtimeMetadata: () => ({ mode, branch: currentBranch(cwd), cwd, timestamp: new Date().toISOString() }),

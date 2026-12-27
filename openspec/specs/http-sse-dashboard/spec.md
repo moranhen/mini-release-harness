@@ -71,3 +71,11 @@ High-risk tool calls inside `HarnessServer` SHALL suspend via an async `PreToolH
 - **WHEN** assistant messages contain Markdown (`#`/`##`/`###`, `**bold**`, `*italic*`, inline code, fenced code blocks, lists, tables, blockquotes, `https://` links) mixed with untrusted HTML or dangerous URL schemes (`<script>alert(1)</script>`, `<img src=x onerror=alert(1)>`, `[click](javascript:alert(1))`)
 - **THEN** the dashboard's Markdown renderer SHALL HTML-escape all raw HTML characters (`&`, `<`, `>`, `"`, `'`) FIRST before applying Markdown formatting
 - **AND** SHALL allow links ONLY for `http://` and `https://` schemes, neutralizing all `<script>`, `<img onerror>`, and `javascript:` payloads while cleanly rendering valid Markdown structures.
+
+### Requirement: Phase routing in the SSE inspector
+The dashboard SHALL display `phase_route` telemetry on live delivery and replay.
+
+#### Scenario: Receive a routing audit event
+- **WHEN** an SSE event describes a phase decision
+- **THEN** the inspector SHALL show escaped model labels, status, latency and available Arbiter tokens
+- **AND** SHALL refresh session metrics and distinguish the Probe-only cost estimate.

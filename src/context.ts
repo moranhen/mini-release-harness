@@ -591,16 +591,19 @@ export class PreemptiveCompaction {
     if (opts.signal?.aborted) return unchanged;
     let split = draft.splitIndex;
     let mode: ScheduledResult["mode"] = prewarmed ? "preemptive-swap" : "standard";
-    if (!summary || !matchesDraft(messages, draft)) {
-      // A failed speculative call is never retried against the network.
+    let candidate = summary && matchesDraft(messages, draft) ? installSummary(summary, messages.slice(split)) : undefined;
+    // A valid early prefix may leave too much newer history to fit. Recompute the
+    // whole-block boundary once and avoid a second network request.
+    if (!summary || !candidate || (prewarmed && estimateTokens(candidate, opts.systemPrompt) / (opts.contextWindowTokens ?? 32_000) >= this.compactRatio)) {
       mode = "standard";
       split = safeSplit(messages, opts.keepRecentMessages);
       if (!split) return unchanged;
       summary = await summarizePrefix(messages.slice(0, split), deterministicSixElementSummarize, opts.signal, true);
       if (!summary || opts.signal?.aborted) return unchanged;
+      candidate = installSummary(summary, messages.slice(split));
     }
     return {
-      messages: installSummary(summary, messages.slice(split)), compacted: true,
+      messages: candidate, compacted: true,
       droppedCount: split, estimatedTokensBefore, summary, mode, waitMs,
     };
   }

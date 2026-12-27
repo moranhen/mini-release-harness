@@ -6,6 +6,7 @@
  */
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { cacheRate, sumUsage } from "./provider.js";
 import type {
   AgentMessage,
   SessionEvent,
@@ -48,10 +49,7 @@ export function computeSessionMetrics(events: SessionEvent[]): SessionMetrics {
   let baselinePrefixHash: string | null = null;
   let prefixHash: string | null = null;
   let prefixDriftCount = 0;
-  let promptTokens = 0;
-  let cachedTokens = 0;
-  let completionTokens = 0;
-  let totalTokens = 0;
+  let probeUsage = sumUsage(), arbiterUsage = sumUsage();
   let turnCount = 0;
   let compactionCount = 0;
   let circuitBreakerCount = 0;
@@ -64,10 +62,7 @@ export function computeSessionMetrics(events: SessionEvent[]): SessionMetrics {
         turnCount++;
         if (!baselinePrefixHash) baselinePrefixHash = ev.prefixHash;
         prefixHash = ev.prefixHash;
-        promptTokens += ev.usage.promptTokens;
-        cachedTokens += ev.usage.cachedTokens;
-        completionTokens += ev.usage.completionTokens;
-        totalTokens += ev.usage.totalTokens;
+        probeUsage = sumUsage(probeUsage, ev.usage);
         break;
       case "turn_metrics":
         if (!baselinePrefixHash) baselinePrefixHash = ev.prefixHash;
@@ -75,12 +70,7 @@ export function computeSessionMetrics(events: SessionEvent[]): SessionMetrics {
         turnLatenciesMs.push(ev.latencyMs);
         break;
       case "phase_route":
-        if (ev.arbiterUsage) {
-          promptTokens += ev.arbiterUsage.promptTokens;
-          cachedTokens += ev.arbiterUsage.cachedTokens;
-          completionTokens += ev.arbiterUsage.completionTokens;
-          totalTokens += ev.arbiterUsage.totalTokens;
-        }
+        if (ev.arbiterUsage) arbiterUsage = sumUsage(arbiterUsage, ev.arbiterUsage);
         break;
       case "prefix_drift":
         prefixDriftCount++;
@@ -122,22 +112,24 @@ export function computeSessionMetrics(events: SessionEvent[]): SessionMetrics {
     }
   }
 
-  const kvCacheHitRate = promptTokens > 0 ? cachedTokens / promptTokens : 0;
+  const usage = sumUsage(probeUsage, arbiterUsage);
   const p95LatencyMs = computePercentile(turnLatenciesMs, 95);
   return {
     prefixHash,
     baselinePrefixHash,
     prefixDriftCount,
-    kvCacheHitRate,
+    kvCacheHitRate: cacheRate(usage),
+    probeUsage, arbiterUsage, probeCacheHitRate: cacheRate(probeUsage),
     turnLatenciesMs,
     p95LatencyMs,
     p95TurnLatencyMs: p95LatencyMs,
     turnCount,
-    promptTokens,
-    cachedTokens,
-    completionTokens,
-    totalTokens,
-    estimatedCostUsd: estimateSessionCostUsd(promptTokens, cachedTokens, completionTokens),
+    promptTokens: usage.promptTokens,
+    cachedTokens: usage.cachedTokens,
+    completionTokens: usage.completionTokens,
+    totalTokens: usage.totalTokens,
+    estimatedCostScope: "probe_only",
+    estimatedCostUsd: estimateSessionCostUsd(probeUsage.promptTokens, probeUsage.cachedTokens, probeUsage.completionTokens),
     compactionCount,
     circuitBreakerCount,
     hitlEvents,
