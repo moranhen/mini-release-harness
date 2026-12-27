@@ -18,6 +18,30 @@ import type {
 } from "./types.js";
 
 export const SESSION_ID_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
+export const ORPHAN_TOOL_RESULT_CONTENT = "Interrupted: previous run ended before this tool completed (execution state unknown; do not assume success).";
+
+// 只读孤儿 tool_call 自愈：在最终重建消息序列上为中断未闭合的 assistant.tool_calls 补齐 Fail-Closed 合成 tool_result（不改写磁盘 JSONL、100% 幂等）
+export function healOrphanToolCalls(messages: AgentMessage[]): AgentMessage[] {
+  const out: AgentMessage[] = [];
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i]!;
+    out.push(msg);
+    if (msg.role === "assistant" && msg.tool_calls?.length) {
+      const answered = new Set<string>();
+      while (i + 1 < messages.length && messages[i + 1]!.role === "tool") {
+        const t = messages[++i]!;
+        if (t.tool_call_id) answered.add(t.tool_call_id);
+        out.push(t);
+      }
+      for (const call of msg.tool_calls) {
+        if (!answered.has(call.id)) {
+          out.push({ role: "tool", tool_call_id: call.id, name: call.name, synthetic: true, content: ORPHAN_TOOL_RESULT_CONTENT });
+        }
+      }
+    }
+  }
+  return out;
+}
 
 export function isValidSessionId(sessionId: string): boolean {
   return SESSION_ID_REGEX.test(sessionId);
@@ -75,6 +99,10 @@ export function computeSessionMetrics(events: SessionEvent[]): SessionMetrics {
       case "prefix_drift":
         prefixDriftCount++;
         prefixHash = ev.actualHash;
+        break;
+      case "prefix_rebased":
+        baselinePrefixHash = ev.newHash;
+        prefixHash = ev.newHash;
         break;
       case "compaction":
         compactionCount++;
@@ -261,18 +289,53 @@ export class SessionStore {
     return this.readAll().filter((ev) => ev.seq > floor);
   }
 
-  // 状态重放：遇 message 追加，遇 compaction 检查点则直接用压缩后的整块消息覆盖，保证恢复结果与内存态 100% 一致
+  // 状态重放：遇 message 追加，遇 compaction 检查点则直接用压缩后的整块消息覆盖，并在最终重建序列上只读自愈崩溃孤儿 tool_calls
   loadMessages(): AgentMessage[] {
     let msgs: AgentMessage[] = [];
     for (const ev of this.readAll()) {
       if (ev.type === "message") msgs.push(ev.message);
       else if (ev.type === "compaction") msgs = [...ev.messages];
     }
-    return msgs;
+    return healOrphanToolCalls(msgs);
   }
 
-  // 恢复 Turn 1 记录的首条 usage.prefixHash 作为基线，防止进程重启后误改 System Prompt/工具列表却逃过前缀漂移检测
-  getBaselinePrefixHash(): string | undefined { return this.readAll().find((e) => e.type === "usage")?.prefixHash; }
+  // 恢复最新生效的前缀基线：优先取最近一次合法 prefix_rebased.newHash，否则沿用首条 usage.prefixHash
+  getBaselinePrefixHash(): string | undefined {
+    let baseline: string | undefined;
+    for (const ev of this.readAll()) {
+      if (ev.type === "usage" && !baseline) baseline = ev.prefixHash;
+      else if (ev.type === "prefix_rebased") baseline = ev.newHash;
+    }
+    return baseline;
+  }
+
+  // 读取最近一条持久化事件的 UTC 时间戳（ms），供跨重启 KV-Cache TTL 过期判断使用
+  getLastEventTimestamp(): number | undefined {
+    const events = this.readAll();
+    for (let i = events.length - 1; i >= 0; i--) {
+      const ms = Date.parse(events[i]!.ts);
+      if (Number.isFinite(ms)) return ms;
+    }
+    return undefined;
+  }
+
+  // 聚合最新生效的会话元信息（融合 session_meta 与后续 prefix_rebased 更新的 memoryVersion / toolsetHash）
+  getSessionMeta(): { title?: string; workspaceRoot?: string; mode?: string; memoryVersion?: number; toolsetHash?: string } {
+    const meta: { title?: string; workspaceRoot?: string; mode?: string; memoryVersion?: number; toolsetHash?: string } = {};
+    for (const ev of this.readAll()) {
+      if (ev.type === "session_meta") {
+        if (ev.title !== undefined) meta.title = ev.title;
+        if (ev.workspaceRoot !== undefined) meta.workspaceRoot = ev.workspaceRoot;
+        if (ev.mode !== undefined) meta.mode = ev.mode;
+        if (ev.memoryVersion !== undefined) meta.memoryVersion = ev.memoryVersion;
+        if (ev.toolsetHash !== undefined) meta.toolsetHash = ev.toolsetHash;
+      } else if (ev.type === "prefix_rebased") {
+        if (ev.newMemoryVersion !== undefined) meta.memoryVersion = ev.newMemoryVersion;
+        if (ev.newToolsetHash !== undefined) meta.toolsetHash = ev.newToolsetHash;
+      }
+    }
+    return meta;
+  }
 
   getMetrics(): SessionMetrics { return computeSessionMetrics(this.readAll()); }
 

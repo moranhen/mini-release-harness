@@ -5,7 +5,7 @@
  * - 核心不变量 2：所有事件先落盘 JSONL 分配单调递增 seq 再推送 SSE（支持 Last-Event-ID 无重复补发）；异步 HITL 审批幂等且超时自动 Fail-Closed 拒绝。
  */
 import { execFileSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -13,8 +13,8 @@ import path from "node:path";
 import { z } from "zod";
 import { canonicalizeTools, computePrefixHash, type CompactionSummarizer } from "./context.js";
 import { renderDashboardHtml } from "./dashboard.js";
-import { composeSystemPromptWithMemory, loadFrozenMemorySnapshot } from "./dream.js";
-import { agentLoop } from "./loop.js";
+import { composeSystemPromptWithMemory, loadFrozenMemorySnapshot, type FrozenMemorySnapshot } from "./dream.js";
+import { agentLoop, type PrefixRebaseOptions } from "./loop.js";
 import { makeUsage, MockReplayProvider } from "./provider.js";
 import { isValidSessionId, listSessions, SessionStore } from "./session.js";
 import { composeSystemPromptWithAgentsGuide, createDefaultTools, loadWorkspaceAgentsGuide, safePath, STATIC_SYSTEM_PROMPT } from "./tools.js";
@@ -33,6 +33,7 @@ export const DEFAULT_SERVER_PORT = 3789;
 export const DEFAULT_MAX_BODY_BYTES = 256 * 1024;
 export const DEFAULT_HITL_TIMEOUT_MS = 5 * 60 * 1000;
 export const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000;
+export const DEFAULT_CACHE_TTL_MS = 10 * 60 * 1000;
 const APPROVAL_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 
 export interface ProviderFactoryContext {
@@ -57,6 +58,7 @@ export interface HarnessServerOptions {
   maxBodyBytes?: number;
   hitlTimeoutMs?: number;
   heartbeatIntervalMs?: number;
+  cacheTtlMs?: number;
   maxTurns?: number;
   maxConsecutiveToolFailures?: number;
   toolTimeoutMs?: number;
@@ -113,6 +115,7 @@ interface SessionRuntime {
   store: SessionStore;
   workspaceRoot: string;
   frozenSystemPrompt: string;
+  pinnedMemoryVersion?: number;
   status: SessionStatus;
   abortController: AbortController | null;
   steeringQueue: string[];
@@ -437,6 +440,7 @@ export class HarnessServer {
   private readonly maxBodyBytes: number;
   private readonly hitlTimeoutMs: number;
   private readonly heartbeatIntervalMs: number;
+  private readonly cacheTtlMs: number;
   private readonly server: Server;
   private readonly runtimes = new Map<string, SessionRuntime>();
   private readonly sseCleanups = new Set<() => void>();
@@ -450,6 +454,7 @@ export class HarnessServer {
     this.maxBodyBytes = opts.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
     this.hitlTimeoutMs = opts.hitlTimeoutMs ?? DEFAULT_HITL_TIMEOUT_MS;
     this.heartbeatIntervalMs = opts.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
+    this.cacheTtlMs = opts.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
     this.server = createServer((req, res) => {
       void this.handleRequest(req, res).catch((err) => {
         if (err instanceof HttpError) {
@@ -525,13 +530,19 @@ export class HarnessServer {
     return realpathSync(candidate);
   }
 
-  private buildFrozenSystemPrompt(workspaceRoot: string): string {
+  private buildFrozenSystemPrompt(workspaceRoot: string, snapshot?: FrozenMemorySnapshot | null): string {
     const base = this.opts.staticSystemPrompt ?? STATIC_SYSTEM_PROMPT;
     const withAgents = this.opts.includeAgentsGuide === false
       ? base
       : composeSystemPromptWithAgentsGuide(base, loadWorkspaceAgentsGuide(workspaceRoot));
-    const snapshot = this.opts.memoryDir ? loadFrozenMemorySnapshot(this.opts.memoryDir) : undefined;
-    return composeSystemPromptWithMemory(withAgents, snapshot);
+    const resolvedSnapshot = snapshot === undefined
+      ? (this.opts.memoryDir ? loadFrozenMemorySnapshot(this.opts.memoryDir) : undefined)
+      : (snapshot ?? undefined);
+    return composeSystemPromptWithMemory(withAgents, resolvedSnapshot);
+  }
+
+  private computeToolsetHash(tools: ToolDef[]): string {
+    return createHash("sha256").update(JSON.stringify(canonicalizeTools(tools))).digest("hex");
   }
 
   private getCurrentPrefixHash(): string | null {
@@ -558,16 +569,24 @@ export class HarnessServer {
     if (!store.exists()) throw new HttpError(404, `Session not found: ${sessionId}`);
 
     const summary = store.getSummary();
+    const meta = store.getSessionMeta();
     let workspaceRoot = this.workspaceRoot;
     if (summary.workspaceRoot && existsSync(summary.workspaceRoot)) {
       try { workspaceRoot = this.resolveWorkspace(summary.workspaceRoot); }
       catch { workspaceRoot = this.workspaceRoot; }
     }
+    const pinnedVer = meta.memoryVersion !== undefined && meta.memoryVersion >= 1 ? meta.memoryVersion : undefined;
+    const snapshot = this.opts.memoryDir
+      ? (pinnedVer !== undefined
+        ? loadFrozenMemorySnapshot(this.opts.memoryDir, pinnedVer)
+        : (store.getBaselinePrefixHash() ? undefined : loadFrozenMemorySnapshot(this.opts.memoryDir)))
+      : undefined;
 
     const rt: SessionRuntime = {
       store,
       workspaceRoot,
-      frozenSystemPrompt: this.buildFrozenSystemPrompt(workspaceRoot),
+      frozenSystemPrompt: this.buildFrozenSystemPrompt(workspaceRoot, snapshot ?? null),
+      pinnedMemoryVersion: snapshot?.version,
       status: summary.status === "error" ? "error" : "idle",
       abortController: null,
       steeringQueue: [],
@@ -693,17 +712,22 @@ export class HarnessServer {
             throw new HttpError(409, `Session already exists: ${sessionId}`);
           }
           const workspaceRoot = this.resolveWorkspace(parsed.data.workspaceRoot);
+          const snapshot = this.opts.memoryDir ? loadFrozenMemorySnapshot(this.opts.memoryDir) : undefined;
+          const toolsetHash = this.computeToolsetHash(this.resolveTools());
           store.ensureInitialized();
           store.append({
             type: "session_meta",
             ...(parsed.data.title?.trim() ? { title: parsed.data.title.trim() } : {}),
             workspaceRoot,
             ...(this.opts.modeLabel ? { mode: this.opts.modeLabel } : {}),
+            ...(snapshot ? { memoryVersion: snapshot.version } : {}),
+            toolsetHash,
           });
           const rt: SessionRuntime = {
             store,
             workspaceRoot,
-            frozenSystemPrompt: this.buildFrozenSystemPrompt(workspaceRoot),
+            frozenSystemPrompt: this.buildFrozenSystemPrompt(workspaceRoot, snapshot ?? null),
+            pinnedMemoryVersion: snapshot?.version,
             status: "idle",
             abortController: null,
             steeringQueue: [],
@@ -1065,6 +1089,46 @@ export class HarnessServer {
         while (currentPrompt !== undefined) {
           const provider = this.resolveProvider(rt, currentPrompt);
           const tools = this.resolveTools();
+          let prefixRebase: PrefixRebaseOptions | undefined;
+          if (rt.store.getBaselinePrefixHash()) {
+            const meta = rt.store.getSessionMeta();
+            const currentToolsetHash = this.computeToolsetHash(tools);
+            const lastPriorTs = rt.store.getLastEventTimestamp();
+            const ttlExpired = lastPriorTs !== undefined && Math.max(0, Date.now() - lastPriorTs) >= this.cacheTtlMs;
+            let reasonIfChanged: PrefixRebaseOptions["reasonIfChanged"];
+            let previousMemoryVersion: number | undefined;
+            let newMemoryVersion: number | undefined;
+
+            if (this.opts.memoryDir) {
+              const pinnedVer = meta.memoryVersion !== undefined && meta.memoryVersion >= 1 ? meta.memoryVersion : undefined;
+              const pinnedSnap = pinnedVer !== undefined ? loadFrozenMemorySnapshot(this.opts.memoryDir, pinnedVer) : undefined;
+              const pinnedMissing = pinnedVer !== undefined && !pinnedSnap;
+              if (ttlExpired || pinnedMissing) {
+                const latestSnap = loadFrozenMemorySnapshot(this.opts.memoryDir);
+                rt.frozenSystemPrompt = this.buildFrozenSystemPrompt(rt.workspaceRoot, latestSnap ?? null);
+                rt.pinnedMemoryVersion = latestSnap?.version;
+                if (latestSnap?.version !== pinnedVer) {
+                  reasonIfChanged = "memory_upgraded";
+                  previousMemoryVersion = pinnedVer;
+                  newMemoryVersion = latestSnap?.version ?? 0;
+                }
+              }
+            } else if (ttlExpired) {
+              rt.frozenSystemPrompt = this.buildFrozenSystemPrompt(rt.workspaceRoot, null);
+            }
+
+            if (!reasonIfChanged && meta.toolsetHash !== undefined && meta.toolsetHash !== currentToolsetHash) {
+              reasonIfChanged = "toolset_changed";
+            }
+
+            prefixRebase = {
+              cacheTtlMs: this.cacheTtlMs,
+              ...(reasonIfChanged ? { reasonIfChanged } : {}),
+              ...(previousMemoryVersion !== undefined ? { previousMemoryVersion } : {}),
+              ...(newMemoryVersion !== undefined ? { newMemoryVersion } : {}),
+              ...(currentToolsetHash !== meta.toolsetHash ? { newToolsetHash: currentToolsetHash } : {}),
+            };
+          }
           const result = await agentLoop({
             provider,
             staticSystemPrompt: rt.frozenSystemPrompt,
@@ -1086,6 +1150,7 @@ export class HarnessServer {
             compactor: this.opts.compactor,
             offloadMaxBytes: this.opts.offloadMaxBytes,
             prefixDriftMode: this.opts.prefixDriftMode,
+            prefixRebase,
             runtimeMetadata: () => ({
               sessionId: rt.store.id,
               branch: currentBranch(rt.workspaceRoot),

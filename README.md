@@ -2,7 +2,7 @@
 
 > **Language**: **English** | [简体中文](./README.zh-CN.md)
 
-A minimal, production-style TypeScript Agent Harness for local Git PR review and release warrooms — built with **zero heavy frameworks** and **only 1 runtime dependency (`zod`)**, totaling **`6,225` lines across `12` modules** in `src/`, verified by **`82` deterministic tests across `13` suites** and governed by living [OpenSpec contracts](./openspec/specs/). Every loop transition, KV-cache boundary, security gate, and compaction policy is explicit, auditable, and designed to be read end-to-end without framework magic.
+A minimal, production-style TypeScript Agent Harness for local Git PR review and release warrooms — built with **zero heavy frameworks** and **only 1 runtime dependency (`zod`)**, totaling **`6,402` lines across `12` modules** in `src/`, verified by **`85` deterministic tests across `13` suites** and governed by living [OpenSpec contracts](./openspec/specs/). Every loop transition, KV-cache boundary, security gate, and compaction policy is explicit, auditable, and designed to be read end-to-end without framework magic.
 
 ### Core Capabilities
 
@@ -42,7 +42,7 @@ flowchart TD
 
 ```bash
 npm install
-npx tsc --noEmit && npm test        # Strict typecheck + 82 deterministic tests across 13 suites
+npx tsc --noEmit && npm test        # Strict typecheck + 85 deterministic tests across 13 suites
 npm run eval -- --mock              # 12/12 Code pass^3, 100% Judge pass@1, 0 unauth HITL (36 trials)
 npm run bench:compaction -- --mock  # Sync 75% vs 60%/75% pre-emptive compaction stall benchmark (offline)
 npm run serve -- --mock             # Zero-build observability & async HITL cockpit at http://127.0.0.1:3789
@@ -125,23 +125,23 @@ Controlled 3-stage long-session comparison (`contextWindowTokens=5500`, `keepRec
 ```text
 mini-release-harness/
 ├── AGENTS.md                           # 24 lines — thin root contract: map, exact commands, Never redlines
-├── src/                                # 6,225 total lines across 12 modules (1 runtime dep: zod)
+├── src/                                # 6,402 total lines across 12 modules (1 runtime dep: zod)
 │   ├── arbiter.ts          (128)       # Zero-tool read-only grounding review, timeout fallback, routing
-│   ├── types.ts            (160)       # Core contracts, reasoning items, SessionEvent & metrics types
+│   ├── types.ts            (163)       # Core contracts, reasoning items, SessionEvent & metrics types
 │   ├── tools.ts            (228)       # 4 hot tools, Turn-0 frozen AGENTS.md loader, safePath, flag guard
-│   ├── dream.ts            (236)       # Offline CoW Dreaming (vN->vN+1, anti-poisoning, Snapshot-per-Session)
+│   ├── dream.ts            (242)       # Offline CoW Dreaming (vN->vN+1, anti-poisoning, Snapshot-per-Session)
 │   ├── cli.ts              (244)       # CLI & `serve` entrypoint, live cache metrics, TTY/non-TTY HITL
 │   ├── provider.ts         (259)       # Chat Completions + Responses API adapters, MockReplay, sanitizer
-│   ├── loop.ts             (276)       # Dual-layer agentLoop, 3x circuit breaker, steering & prewarm hooks
 │   ├── mcp-bridge.ts       (290)       # Opt-in stdio MCP lazy-loading bridge (2 meta-tools + dynamic HITL)
-│   ├── session.ts          (321)       # Append-only JSONL store, monotonic seq, slicing & restart recovery
+│   ├── loop.ts             (305)       # Dual-layer agentLoop, 3x breaker, Turn-1 prefix rebase & prewarm hooks
+│   ├── session.ts          (384)       # Append-only JSONL store, crash-orphan heal, seq slicing & resume
 │   ├── context.ts          (642)       # SHA-256 prefix guard, UTF-8 offload, 60%/75% 6-element compaction
-│   ├── server.ts          (1142)       # Native node:http multi-session SSE server, CSRF guards, async HITL
-│   └── dashboard.ts       (2299)       # Zero-build 3-column bilingual observability & HITL cockpit (HTML/CSS/JS)
-├── tests/                              # 82 deterministic node:test cases across 13 suites (zero API key)
+│   ├── server.ts          (1207)       # Native node:http multi-session SSE server, TTL rebase, CSRF, async HITL
+│   └── dashboard.ts       (2310)       # Zero-build 3-column bilingual observability & HITL cockpit (HTML/CSS/JS)
+├── tests/                              # 85 deterministic node:test cases across 13 suites (zero API key)
 │   ├── planb.test.ts        (30)       # Prewarm, atomic swap, stall telemetry, cancellation & replay
-│   ├── runtime.test.ts      (25)       # Runtime invariants, circuit breaker, Turn-0 AGENTS.md, dual protocols
-│   ├── server.test.ts       (10)       # Multi-session SSE/Last-Event-ID, steering lock, CSRF/415/413, HITL
+│   ├── runtime.test.ts      (27)       # Runtime invariants, crash-orphan heal, Turn-1 rebase, breaker & dual protocols
+│   ├── server.test.ts       (11)       # Multi-session SSE/Last-Event-ID, TTL hybrid rebase, CSRF/415/413, HITL
 │   ├── mcp-bridge.test.ts    (5)       # Real stdio MCP handshake, -92.2% prefix overhead, zero drift & HITL
 │   ├── compaction.test.ts    (4)       # 6-element LLM iterative merge, offload guardrail & HTTP 500 fallback
 │   ├── grader-negative.test.ts (4)     # Negative grader tests catching stuffing, hallucinations & bypasses
@@ -155,7 +155,7 @@ mini-release-harness/
 ### Living Specs & Archived Changes
 
 - **Living Domain Specs** (read only the relevant domain on demand): [agent-runtime](./openspec/specs/agent-runtime/spec.md) · [release-tools](./openspec/specs/release-tools/spec.md) · [context-compaction](./openspec/specs/context-compaction/spec.md) · [mcp-lazy-loading](./openspec/specs/mcp-lazy-loading/spec.md) · [offline-dreaming](./openspec/specs/offline-dreaming/spec.md) · [http-sse-dashboard](./openspec/specs/http-sse-dashboard/spec.md) · [eval-harness](./openspec/specs/eval-harness/spec.md)
-- **Archived Change Deltas & Reports** (skip by default unless auditing history): [v1 Bootstrap](./openspec/changes/archive/2026-12-13-bootstrap-v1/proposal.md) · [v3 Server & Dashboard](./openspec/changes/archive/2026-12-27-v3-runtime-server-dashboard/proposal.md) · [v3 Plan B Design](./openspec/changes/archive/2026-12-27-v3-planb-preemptive-compaction-dual-routing/design.md) · [Plan B A/B/C Evaluation](./openspec/changes/archive/2026-12-27-v3-planb-preemptive-compaction-dual-routing/evaluation.md)
+- **Archived Change Deltas & Reports** (skip by default unless auditing history): [v1 Bootstrap](./openspec/changes/archive/2026-12-13-bootstrap-v1/proposal.md) · [v3 Server & Dashboard](./openspec/changes/archive/2026-12-27-v3-runtime-server-dashboard/proposal.md) · [v3 Plan B Design](./openspec/changes/archive/2026-12-27-v3-planb-preemptive-compaction-dual-routing/design.md) · [Plan B A/B/C Evaluation](./openspec/changes/archive/2026-12-27-v3-planb-preemptive-compaction-dual-routing/evaluation.md) · [v3 Crash-Heal & Prefix Rebase](./openspec/changes/archive/2026-12-27-v3-crash-heal-prefix-rebase/proposal.md)
 
 ### Security Redlines
 

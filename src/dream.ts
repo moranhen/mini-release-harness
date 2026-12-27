@@ -199,8 +199,14 @@ export async function runDream(opts: DreamOptions): Promise<DreamResult> {
   return { version, versionTag, snapshotDir, indexPath, metaPath, currentPath, indexContent, meta };
 }
 
-// Snapshot-per-Session 冻结加载：会话启动时一次性读入当前快照，单会话内永不重读磁盘，保证前缀零漂移
-export function loadFrozenMemorySnapshot(memoryDir: string): FrozenMemorySnapshot | undefined {
+// Snapshot-per-Session 冻结加载：会话启动时一次性读入当前快照（或按需加载指定历史版本 vN），单会话内永不重读磁盘，保证前缀零漂移
+export function loadFrozenMemorySnapshot(memoryDir: string, version?: number): FrozenMemorySnapshot | undefined {
+  if (version !== undefined) {
+    if (!Number.isInteger(version) || version < 1) return undefined;
+    const versionTag = `v${version}`, indexPath = path.join(memoryDir, "snapshots", versionTag, "index.md");
+    const content = existsSync(indexPath) ? readFileSync(indexPath, "utf8").trim() : "";
+    return content ? Object.freeze({ version, versionTag, indexPath, content, loadedAt: new Date().toISOString() }) : undefined;
+  }
   const ptr = readPointer(memoryDir);
   if (!ptr) return undefined;
   const indexPath = path.join(memoryDir, ptr.snapshotRelPath);

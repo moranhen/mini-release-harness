@@ -1193,7 +1193,8 @@ export function renderDashboardHtml(opts: DashboardRenderOptions = {}): string {
     turn_metrics: "单轮指标 · turn_metrics",
     phase_route: "证据复核 · phase_route",
     compaction: "整块压缩 · compaction",
-    prefix_drift: "前缀变化 · prefix_drift",
+    prefix_drift: "前缀漂移 · prefix_drift",
+    prefix_rebased: "前缀重建 · prefix_rebased",
     tool_intercepted: "工具拦截 · tool_intercepted",
     circuit_breaker: "3 次熔断 · circuit_breaker",
     hitl_required: "等待审批 · hitl_required",
@@ -1719,7 +1720,11 @@ export function renderDashboardHtml(opts: DashboardRenderOptions = {}): string {
         + " · " + ev.arbiterLatencyMs + "ms" + (ev.arbiterUsage ? " · " + ev.arbiterUsage.totalTokens + " tok" : "");
     }
     if (ev.type === "compaction") return "折叠 " + ev.droppedCount + " 条消息 · 压缩前≈" + ev.estimatedTokensBefore + " tok";
-    if (ev.type === "prefix_drift") return "Turn " + ev.turn + " · " + String(ev.expectedHash || "").slice(0, 8) + " -> " + String(ev.actualHash || "").slice(0, 8);
+    if (ev.type === "prefix_drift") return "PREFIX DRIFT ALERT · Turn " + ev.turn + " · " + String(ev.expectedHash || "").slice(0, 8) + " -> " + String(ev.actualHash || "").slice(0, 8);
+    if (ev.type === "prefix_rebased") {
+      const ver = ev.newMemoryVersion !== undefined ? " · memory v" + (ev.previousMemoryVersion ?? 0) + "->v" + ev.newMemoryVersion : "";
+      return "PREFIX REBASED · reason=" + (ev.reason || "unknown") + ver + " · " + String(ev.previousHash || "").slice(0, 8) + " -> " + String(ev.newHash || "").slice(0, 8);
+    }
     if (ev.type === "tool_intercepted") return ev.toolName + " 被拦截: " + ev.reason;
     if (ev.type === "circuit_breaker") return ev.toolName + " 连续失败 " + ev.consecutiveFailures + " 次触发熔断";
     if (ev.type === "hitl_required") return ev.toolName + " 挂起等待审批 (" + ev.approvalId + ")";
@@ -1737,7 +1742,7 @@ export function renderDashboardHtml(opts: DashboardRenderOptions = {}): string {
     const tsShort = ev.ts ? ev.ts.slice(11, 19) : "";
     let kind = "";
     if (ev.type === "run_completed" || (ev.type === "hitl_resolved" && ev.approved)) kind = " kind-ok";
-    else if (ev.type === "hitl_required" || ev.type === "compaction") kind = " kind-warn";
+    else if (ev.type === "hitl_required" || ev.type === "compaction" || ev.type === "prefix_rebased") kind = " kind-warn";
     else if (["prefix_drift", "tool_intercepted", "circuit_breaker", "run_error"].includes(ev.type) || (ev.type === "hitl_resolved" && !ev.approved)) kind = " kind-err";
 
     const summary = summarizeSseEvent(ev);
@@ -1859,7 +1864,7 @@ export function renderDashboardHtml(opts: DashboardRenderOptions = {}): string {
   }
 
   function appendChatItem(ev) {
-    const rendersInChat = ["message", "hitl_required", "hitl_resolved", "compaction", "circuit_breaker", "prefix_drift", "run_error"].includes(ev.type);
+    const rendersInChat = ["message", "hitl_required", "hitl_resolved", "compaction", "circuit_breaker", "prefix_drift", "prefix_rebased", "run_error"].includes(ev.type);
     if (!rendersInChat) return;
 
     const feed = $("chatFeed");
@@ -1935,8 +1940,14 @@ export function renderDashboardHtml(opts: DashboardRenderOptions = {}): string {
       feed.appendChild(el);
     } else if (ev.type === "prefix_drift") {
       const el = document.createElement("div");
+      el.className = "callout-card callout-err";
+      el.innerHTML = '🚨 <strong>PREFIX DRIFT ALERT (Turn ' + esc(Number(ev.turn) || 0) + ')</strong>：预期 <code class="md-inline-code">' + esc(String(ev.expectedHash || "").slice(0, 12)) + '</code>，实际 <code class="md-inline-code">' + esc(String(ev.actualHash || "").slice(0, 12)) + "</code>。";
+      feed.appendChild(el);
+    } else if (ev.type === "prefix_rebased") {
+      const el = document.createElement("div");
       el.className = "callout-card callout-warn";
-      el.innerHTML = '⚠️ <strong>检测到静态前缀变化 (Turn ' + esc(Number(ev.turn) || 0) + ')</strong>：预期 <code class="md-inline-code">' + esc(String(ev.expectedHash || "").slice(0, 12)) + '</code>，实际 <code class="md-inline-code">' + esc(String(ev.actualHash || "").slice(0, 12)) + "</code>（多见于切换配置后的旧基线会话）。";
+      const ver = ev.newMemoryVersion !== undefined ? " · memory v" + esc(ev.previousMemoryVersion ?? 0) + " → v" + esc(ev.newMemoryVersion) : "";
+      el.innerHTML = '🔄 <strong>PREFIX REBASED (Turn ' + esc(Number(ev.turn) || 0) + ')</strong> · reason=<code class="md-inline-code">' + esc(ev.reason || "unknown") + "</code>" + ver + ' · <code class="md-inline-code">' + esc(String(ev.previousHash || "").slice(0, 12)) + '</code> → <code class="md-inline-code">' + esc(String(ev.newHash || "").slice(0, 12)) + "</code>";
       feed.appendChild(el);
     } else if (ev.type === "run_error") {
       const el = document.createElement("div");
@@ -1978,7 +1989,7 @@ export function renderDashboardHtml(opts: DashboardRenderOptions = {}): string {
       renderHitlBanner();
     }
 
-    if (["usage", "turn_metrics", "phase_route", "prefix_drift", "compaction", "circuit_breaker", "hitl_required", "hitl_resolved", "run_completed", "run_error"].includes(ev.type)) {
+    if (["usage", "turn_metrics", "phase_route", "prefix_drift", "prefix_rebased", "compaction", "circuit_breaker", "hitl_required", "hitl_resolved", "run_completed", "run_error"].includes(ev.type)) {
       scheduleRefresh();
     }
   }
@@ -2032,7 +2043,7 @@ export function renderDashboardHtml(opts: DashboardRenderOptions = {}): string {
     };
 
     const eventTypes = [
-      "session_meta", "message", "usage", "compaction", "prefix_drift",
+      "session_meta", "message", "usage", "compaction", "prefix_drift", "prefix_rebased",
       "tool_intercepted", "circuit_breaker", "hitl_required", "hitl_resolved",
       "turn_metrics", "phase_route", "run_completed", "run_error",
     ];

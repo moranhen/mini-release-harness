@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -7,8 +7,10 @@ import { after, describe, it } from "node:test";
 import vm from "node:vm";
 import { z } from "zod";
 import { renderDashboardHtml } from "../src/dashboard.js";
+import { runDream } from "../src/dream.js";
 import { makeUsage, MockReplayProvider } from "../src/provider.js";
 import { createHarnessServer, createInteractiveMockProvider, type HarnessServer, type SessionDetailResponse } from "../src/server.js";
+import { ORPHAN_TOOL_RESULT_CONTENT, SessionStore } from "../src/session.js";
 import type { SessionEvent, SessionSummary, ToolDef } from "../src/types.js";
 
 const tmpRoot = mkdtempSync(path.join(tmpdir(), "mini-release-harness-server-test-"));
@@ -1314,8 +1316,17 @@ describe("server.ts — Native HTTP/SSE Multi-Session Server, Async HITL & Obser
       assert.equal(typeof hooks?.isLegacySession, "function");
       assert.equal(typeof hooks?.setServerWorkspaceRoot, "function");
       assert.match(html, /const eventTypes = \[[^\]]*"phase_route"/);
+      assert.match(html, /const eventTypes = \[[^\]]*"prefix_rebased"/);
       assert.equal(hooks.summarizeSseEvent({ type: "phase_route", probeModel: "probe", arbiterModel: "strong",
         status: "applied", arbiterLatencyMs: 42, arbiterUsage: { totalTokens: 123 } }), "probe → strong · 已采用 · 42ms · 123 tok");
+      assert.equal(
+        hooks.summarizeSseEvent({ type: "prefix_rebased", turn: 1, reason: "memory_upgraded", previousMemoryVersion: 1, newMemoryVersion: 2, previousHash: "aaaa11112222", newHash: "bbbb33334444" }),
+        "PREFIX REBASED · reason=memory_upgraded · memory v1->v2 · aaaa1111 -> bbbb3333",
+      );
+      assert.equal(
+        hooks.summarizeSseEvent({ type: "prefix_drift", turn: 2, expectedHash: "aaaa11112222", actualHash: "cccc55556666" }),
+        "PREFIX DRIFT ALERT · Turn 2 · aaaa1111 -> cccc5555",
+      );
 
       // 1. XSS defense & attribute integrity tests: <script>, <img onerror>, javascript:/data: links, code-in-URL breakout, emphasis-vs-href/target="_blank"
       const xssInput = [
@@ -1483,6 +1494,303 @@ describe("server.ts — Native HTTP/SSE Multi-Session Server, Async HITL & Obser
       assert.ok(d2.messages.some((m) => m.role === "assistant" && (m.content ?? "").includes("发版评估与 HITL 审批报告")));
     } finally {
       await server.close();
+    }
+  });
+
+  it("enforces Snapshot-per-Session + TTL hybrid rebase policy (memory v1->v2, toolset_changed, within-TTL drift guard) and heals crash orphans on server resume", async () => {
+    const workspace = path.join(tmpRoot, "ws-hybrid-rebase");
+    const sessionsDir = path.join(tmpRoot, "sessions-hybrid-rebase");
+    const dreamSourceDir = path.join(tmpRoot, "dream-src-hybrid");
+    const memoryDir = path.join(tmpRoot, "memory-hybrid");
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(sessionsDir, { recursive: true });
+    mkdirSync(dreamSourceDir, { recursive: true });
+    writeFileSync(path.join(workspace, "AGENTS.md"), "# Workspace Rules v1\n", "utf8");
+
+    // Seed Dreaming v1
+    const srcStore = new SessionStore("dream-seed-1", dreamSourceDir);
+    srcStore.append({ type: "message", message: { role: "assistant", content: "Verified fact: release branch requires green smoke suite in v1." } });
+    const v1 = await runDream({ sessionsDir: dreamSourceDir, memoryDir });
+    assert.equal(v1.version, 1);
+
+    const toolA: ToolDef<{ x: string }> = {
+      name: "tool_alpha",
+      description: "Alpha tool",
+      parameters: z.object({ x: z.string() }),
+      execute: ({ x }) => `alpha:${x}`,
+    };
+    const toolB: ToolDef<{ y: string }> = {
+      name: "tool_beta",
+      description: "Beta tool",
+      parameters: z.object({ y: z.string() }),
+      execute: ({ y }) => `beta:${y}`,
+    };
+
+    const seenSystemPrompts: string[] = [];
+    const makeRecordingProvider = () => new MockReplayProvider([
+      (req) => {
+        seenSystemPrompts.push(req.systemPrompt);
+        return { message: { role: "assistant", content: `ack-${seenSystemPrompts.length}` }, usage: makeUsage({ promptTokens: 200, cachedTokens: 150 }) };
+      },
+    ]);
+
+    // 1. Server 1 creates session with memory v1 & toolA, runs Turn 1
+    const server1 = createHarnessServer({
+      port: 0, workspaceRoot: workspace, sessionsDir, memoryDir, cacheTtlMs: 600_000,
+      tools: [toolA], provider: makeRecordingProvider,
+    });
+    try {
+      const { url } = await server1.listen(0);
+      const created = await fetch(`${url}/api/sessions`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: "sess-hybrid" }),
+      });
+      assert.equal(created.status, 201);
+      await fetch(`${url}/api/sessions/sess-hybrid/messages`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "Run 1" }),
+      });
+      await waitFor(async () => {
+        const d = (await (await fetch(`${url}/api/sessions/sess-hybrid`)).json()) as SessionDetailResponse;
+        return d.status === "idle" && d.metrics.turnCount === 1 ? d : false;
+      });
+    } finally {
+      await server1.close();
+    }
+    assert.ok(seenSystemPrompts[0]!.includes('version="v1"'));
+    const storeCheck1 = new SessionStore("sess-hybrid", sessionsDir, { strictId: true });
+    assert.equal(storeCheck1.getSessionMeta().memoryVersion, 1);
+    assert.ok(storeCheck1.getSessionMeta().toolsetHash);
+
+    // Offline Dreaming upgrades memory v1 -> v2 (v1 remains intact via CoW)
+    const srcStore2 = new SessionStore("dream-seed-2", dreamSourceDir);
+    srcStore2.append({ type: "message", message: { role: "assistant", content: "Verified fact: v2 adds mandatory rollback drill verification." } });
+    const v2 = await runDream({ sessionsDir: dreamSourceDir, memoryDir });
+    assert.equal(v2.version, 2);
+
+    // 2. Server 2 resumes within TTL -> keeps pinned v1 (0 drift, 0 rebase, hot cache preserved!)
+    const server2 = createHarnessServer({
+      port: 0, workspaceRoot: workspace, sessionsDir, memoryDir, cacheTtlMs: 600_000,
+      tools: [toolA], provider: makeRecordingProvider,
+    });
+    try {
+      const { url } = await server2.listen(0);
+      await fetch(`${url}/api/sessions/sess-hybrid/messages`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "Run 2 within TTL" }),
+      });
+      const d2 = await waitFor(async () => {
+        const d = (await (await fetch(`${url}/api/sessions/sess-hybrid`)).json()) as SessionDetailResponse;
+        return d.status === "idle" && d.metrics.turnCount === 2 ? d : false;
+      });
+      assert.equal(d2.metrics.prefixDriftCount, 0);
+    } finally {
+      await server2.close();
+    }
+    assert.ok(seenSystemPrompts[1]!.includes('version="v1"'), "Hot cache within TTL must stay pinned to v1");
+    assert.equal(new SessionStore("sess-hybrid", sessionsDir, { strictId: true }).getEvents().filter((e) => e.type === "prefix_rebased").length, 0);
+
+    // 3. Server 3 resumes AFTER TTL expiration (cacheTtlMs: 0) -> upgrades to v2 and emits prefix_rebased(memory_upgraded)
+    const server3 = createHarnessServer({
+      port: 0, workspaceRoot: workspace, sessionsDir, memoryDir, cacheTtlMs: 0,
+      tools: [toolA], provider: makeRecordingProvider,
+    });
+    try {
+      const { url } = await server3.listen(0);
+      await fetch(`${url}/api/sessions/sess-hybrid/messages`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "Run 3 after TTL" }),
+      });
+      const d3 = await waitFor(async () => {
+        const d = (await (await fetch(`${url}/api/sessions/sess-hybrid`)).json()) as SessionDetailResponse;
+        return d.status === "idle" && d.metrics.turnCount === 3 ? d : false;
+      });
+      assert.equal(d3.metrics.prefixDriftCount, 0);
+    } finally {
+      await server3.close();
+    }
+    assert.ok(seenSystemPrompts[2]!.includes('version="v2"'), "Expired TTL must upgrade to latest memory v2");
+    const storeCheck3 = new SessionStore("sess-hybrid", sessionsDir, { strictId: true });
+    const rebaseEvs = storeCheck3.getEvents().filter((e) => e.type === "prefix_rebased");
+    assert.equal(rebaseEvs.length, 1);
+    assert.equal(rebaseEvs[0]!.reason, "memory_upgraded");
+    assert.equal(rebaseEvs[0]!.previousMemoryVersion, 1);
+    assert.equal(rebaseEvs[0]!.newMemoryVersion, 2);
+    assert.equal(storeCheck3.getSessionMeta().memoryVersion, 2);
+
+    // 4. Server 4 resumes within TTL with SAME v2 -> State-Machine Continuity: NO redundant rebase, 0 drift!
+    const server4 = createHarnessServer({
+      port: 0, workspaceRoot: workspace, sessionsDir, memoryDir, cacheTtlMs: 600_000,
+      tools: [toolA], provider: makeRecordingProvider,
+    });
+    try {
+      const { url } = await server4.listen(0);
+      await fetch(`${url}/api/sessions/sess-hybrid/messages`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "Run 4 post-rebase continuity" }),
+      });
+      const d4 = await waitFor(async () => {
+        const d = (await (await fetch(`${url}/api/sessions/sess-hybrid`)).json()) as SessionDetailResponse;
+        return d.status === "idle" && d.metrics.turnCount === 4 ? d : false;
+      });
+      assert.equal(d4.metrics.prefixDriftCount, 0);
+    } finally {
+      await server4.close();
+    }
+    assert.ok(seenSystemPrompts[3]!.includes('version="v2"'));
+    assert.equal(new SessionStore("sess-hybrid", sessionsDir, { strictId: true }).getEvents().filter((e) => e.type === "prefix_rebased").length, 1);
+
+    // 5. Server 5 restarts with a different toolset (toolA + toolB) within TTL -> emits prefix_rebased(toolset_changed) and updates toolsetHash
+    const server5 = createHarnessServer({
+      port: 0, workspaceRoot: workspace, sessionsDir, memoryDir, cacheTtlMs: 600_000,
+      tools: [toolA, toolB], provider: makeRecordingProvider,
+    });
+    try {
+      const { url } = await server5.listen(0);
+      await fetch(`${url}/api/sessions/sess-hybrid/messages`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "Run 5 toolset changed" }),
+      });
+      const d5 = await waitFor(async () => {
+        const d = (await (await fetch(`${url}/api/sessions/sess-hybrid`)).json()) as SessionDetailResponse;
+        return d.status === "idle" && d.metrics.turnCount === 5 ? d : false;
+      });
+      assert.equal(d5.metrics.prefixDriftCount, 0);
+
+      // Run 6 on same server5 must NOT re-trigger toolset_changed
+      await fetch(`${url}/api/sessions/sess-hybrid/messages`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "Run 6 after toolset rebase" }),
+      });
+      await waitFor(async () => {
+        const d = (await (await fetch(`${url}/api/sessions/sess-hybrid`)).json()) as SessionDetailResponse;
+        return d.status === "idle" && d.metrics.turnCount === 6 ? d : false;
+      });
+    } finally {
+      await server5.close();
+    }
+    const allRebases = new SessionStore("sess-hybrid", sessionsDir, { strictId: true }).getEvents().filter((e) => e.type === "prefix_rebased");
+    assert.equal(allRebases.length, 2);
+    assert.equal(allRebases[1]!.reason, "toolset_changed");
+    assert.ok(allRebases[1]!.newToolsetHash);
+
+    // 6. Unexplained AGENTS.md edit within TTL with identical memoryVersion & toolsetHash STILL fires prefix_drift / PrefixDriftError
+    writeFileSync(path.join(workspace, "AGENTS.md"), "# Workspace Rules v2 UNEXPECTED HOT EDIT\n", "utf8");
+    const server6 = createHarnessServer({
+      port: 0, workspaceRoot: workspace, sessionsDir, memoryDir, cacheTtlMs: 600_000,
+      tools: [toolA, toolB], provider: makeRecordingProvider,
+    });
+    try {
+      const { url } = await server6.listen(0);
+      await fetch(`${url}/api/sessions/sess-hybrid/messages`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "Run 7 unexpected AGENTS.md drift" }),
+      });
+      const dErr = await waitFor(async () => {
+        const d = (await (await fetch(`${url}/api/sessions/sess-hybrid`)).json()) as SessionDetailResponse;
+        return d.status === "error" ? d : false;
+      });
+      assert.match(dErr.lastError ?? "", /KV-cache prefix drift/);
+      assert.equal(dErr.metrics.prefixDriftCount, 1);
+    } finally {
+      await server6.close();
+    }
+
+    // 6b. Pinned snapshot file deleted within TTL -> upgrades cleanly to latest v2 with prefix_rebased(memory_upgraded)
+    writeFileSync(path.join(workspace, "AGENTS.md"), "# Workspace Rules v1\n", "utf8");
+    const memMissingDir = path.join(tmpRoot, "memory-pinned-gone");
+    await runDream({ sessionsDir: dreamSourceDir, memoryDir: memMissingDir }); // v1
+    const sPin1 = createHarnessServer({
+      port: 0, workspaceRoot: workspace, sessionsDir, memoryDir: memMissingDir, cacheTtlMs: 600_000,
+      tools: [toolA], provider: makeRecordingProvider,
+    });
+    try {
+      const { url } = await sPin1.listen(0);
+      await fetch(`${url}/api/sessions`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: "sess-pinned-gone" }),
+      });
+      await fetch(`${url}/api/sessions/sess-pinned-gone/messages`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "Pin v1" }),
+      });
+      await waitFor(async () => {
+        const d = (await (await fetch(`${url}/api/sessions/sess-pinned-gone`)).json()) as SessionDetailResponse;
+        return d.status === "idle" && d.metrics.turnCount === 1 ? d : false;
+      });
+    } finally {
+      await sPin1.close();
+    }
+    const srcStore3 = new SessionStore("dream-seed-3", dreamSourceDir);
+    srcStore3.append({ type: "message", message: { role: "assistant", content: "Verified fact: v2 replaces deleted v1 cleanly." } });
+    await runDream({ sessionsDir: dreamSourceDir, memoryDir: memMissingDir }); // v2
+    rmSync(path.join(memMissingDir, "snapshots", "v1"), { recursive: true, force: true });
+    const sPin2 = createHarnessServer({
+      port: 0, workspaceRoot: workspace, sessionsDir, memoryDir: memMissingDir, cacheTtlMs: 600_000,
+      tools: [toolA], provider: makeRecordingProvider,
+    });
+    try {
+      const { url } = await sPin2.listen(0);
+      await fetch(`${url}/api/sessions/sess-pinned-gone/messages`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "Resume after v1 deleted" }),
+      });
+      const dPin2 = await waitFor(async () => {
+        const d = (await (await fetch(`${url}/api/sessions/sess-pinned-gone`)).json()) as SessionDetailResponse;
+        return d.status === "idle" && d.metrics.turnCount === 2 ? d : false;
+      });
+      assert.equal(dPin2.metrics.prefixDriftCount, 0);
+    } finally {
+      await sPin2.close();
+    }
+    const pinRebases = new SessionStore("sess-pinned-gone", sessionsDir, { strictId: true }).getEvents().filter((e) => e.type === "prefix_rebased");
+    assert.equal(pinRebases.length, 1);
+    assert.equal(pinRebases[0]!.reason, "memory_upgraded");
+    assert.equal(pinRebases[0]!.previousMemoryVersion, 1);
+    assert.equal(pinRebases[0]!.newMemoryVersion, 2);
+
+    // 7. Crash orphan tool_call in JSONL heals read-only on GET /api/sessions/:id and resumes cleanly on POST /messages
+    const crashedStore = new SessionStore("sess-crashed-orphan", sessionsDir, { strictId: true });
+    crashedStore.append({ type: "session_meta", title: "Crashed Run", workspaceRoot: workspace });
+    crashedStore.append({ type: "message", message: { role: "user", content: "Run alpha" } });
+    crashedStore.append({
+      type: "message",
+      message: { role: "assistant", content: null, tool_calls: [{ id: "crash_tc_1", name: "tool_alpha", arguments: '{"x":"1"}' }] },
+    });
+    const crashedRawBefore = readFileSync(crashedStore.filePath, "utf8");
+    let receivedMessages: unknown[] = [];
+    const server7 = createHarnessServer({
+      port: 0, workspaceRoot: workspace, sessionsDir, cacheTtlMs: 600_000,
+      tools: [toolA],
+      provider: () => new MockReplayProvider([
+        (req) => {
+          receivedMessages = [...req.messages];
+          return { message: { role: "assistant", content: "Resumed cleanly after crash heal." }, usage: makeUsage({ promptTokens: 120 }) };
+        },
+      ]),
+    });
+    try {
+      const { url } = await server7.listen(0);
+      const detailBefore = (await (await fetch(`${url}/api/sessions/sess-crashed-orphan`)).json()) as SessionDetailResponse;
+      assert.equal(detailBefore.messages.length, 3);
+      assert.equal(detailBefore.messages[2]!.role, "tool");
+      assert.equal(detailBefore.messages[2]!.tool_call_id, "crash_tc_1");
+      assert.equal(detailBefore.messages[2]!.synthetic, true);
+      assert.equal(detailBefore.messages[2]!.content, ORPHAN_TOOL_RESULT_CONTENT);
+      assert.equal(readFileSync(crashedStore.filePath, "utf8"), crashedRawBefore, "GET detail must not mutate crashed JSONL");
+
+      await fetch(`${url}/api/sessions/sess-crashed-orphan/messages`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "Continue after crash" }),
+      });
+      const detailAfter = await waitFor(async () => {
+        const d = (await (await fetch(`${url}/api/sessions/sess-crashed-orphan`)).json()) as SessionDetailResponse;
+        return d.status === "idle" && d.metrics.turnCount === 1 ? d : false;
+      });
+      assert.ok(detailAfter.messages.some((m) => m.role === "assistant" && m.content === "Resumed cleanly after crash heal."));
+      assert.equal(receivedMessages.length, 4);
+    } finally {
+      await server7.close();
     }
   });
 });

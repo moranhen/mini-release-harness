@@ -2,7 +2,7 @@
 
 > **语言**: [English](./README.md) | **简体中文**
 
-一个极简、生产级风格的 TypeScript Agent Harness，面向本地 Git 仓库提供 PR 审查与发版战情室能力——**零重型 Agent 框架**、**仅 1 个运行时依赖（`zod`）**，`src/` 共 **`6,225` 行代码覆盖 `12` 个模块**，配套 **`82` 条确定性测试（`13` 个套件）** 与活体 [OpenSpec 契约](./openspec/specs/)。每一处循环状态流转、KV-Cache 前缀边界、安全门禁与上下文压缩策略都清晰可见、可直接审计，没有黑盒框架魔法。
+一个极简、生产级风格的 TypeScript Agent Harness，面向本地 Git 仓库提供 PR 审查与发版战情室能力——**零重型 Agent 框架**、**仅 1 个运行时依赖（`zod`）**，`src/` 共 **`6,402` 行代码覆盖 `12` 个模块**，配套 **`85` 条确定性测试（`13` 个套件）** 与活体 [OpenSpec 契约](./openspec/specs/)。每一处循环状态流转、KV-Cache 前缀边界、安全门禁与上下文压缩策略都清晰可见、可直接审计，没有黑盒框架魔法。
 
 ### 核心能力
 
@@ -42,7 +42,7 @@ flowchart TD
 
 ```bash
 npm install
-npx tsc --noEmit && npm test        # 严格类型检查 + 13 个套件共 82 条确定性单测
+npx tsc --noEmit && npm test        # 严格类型检查 + 13 个套件共 85 条确定性单测
 npm run eval -- --mock              # 12/12 Code pass^3，100% Judge pass@1，0 HITL 越权（36 trials）
 npm run bench:compaction -- --mock  # Sync 75% vs 60%/75% 预热压缩阻塞基准（离线确定性）
 npm run serve -- --mock             # 启动零构建可观测与异步 HITL 控制台：http://127.0.0.1:3789
@@ -125,23 +125,23 @@ npm run eval -- --live --k 1 --arbiter-model gpt-6.2-sol
 ```text
 mini-release-harness/
 ├── AGENTS.md                           # 24 行 — 极薄根契约：目录地图、精确验证命令与 Never 红线
-├── src/                                # 共 6,225 行，覆盖 12 个模块（仅 1 个运行时依赖：zod）
+├── src/                                # 共 6,402 行，覆盖 12 个模块（仅 1 个运行时依赖：zod）
 │   ├── arbiter.ts          (128)       # 零工具只读证据复核、超时保底回退与端点路由选择
-│   ├── types.ts            (160)       # 核心契约、推理透传结构与 SessionEvent / Metrics 类型
+│   ├── types.ts            (163)       # 核心契约、推理透传结构与 SessionEvent / Metrics 类型
 │   ├── tools.ts            (228)       # 4 个热层工具、Turn-0 冻结 AGENTS.md 加载、safePath 与防注入
-│   ├── dream.ts            (236)       # 离线 CoW Dreaming（vN->vN+1、防投毒、Snapshot-per-Session）
+│   ├── dream.ts            (242)       # 离线 CoW Dreaming（vN->vN+1、防投毒、Snapshot-per-Session）
 │   ├── cli.ts              (244)       # CLI 与 `serve` 入口、实时缓存命中率与 TTY/非 TTY HITL
 │   ├── provider.ts         (259)       # Chat Completions + Responses API 双适配、MockReplay、消息清洗
-│   ├── loop.ts             (276)       # 双层 agentLoop、3 连败熔断器、Steering 插话与预热压缩调度
 │   ├── mcp-bridge.ts       (290)       # 可选 stdio MCP 懒加载桥接器（2 固定元工具 + 动态 HITL）
-│   ├── session.ts          (321)       # Append-only JSONL 持久化、单调 seq、切片与跨重启恢复
+│   ├── loop.ts             (305)       # 双层 agentLoop、3 连败熔断器、Turn-1 前缀重建与预热压缩调度
+│   ├── session.ts          (384)       # Append-only JSONL 持久化、崩溃孤儿自愈、单调 seq 与跨重启恢复
 │   ├── context.ts          (642)       # SHA-256 前缀守护、UTF-8 落盘、60%/75% 6 要素增量压缩
-│   ├── server.ts          (1142)       # 原生 node:http 多会话 SSE 服务端、CSRF 防护与异步 HITL
-│   └── dashboard.ts       (2299)       # 零构建三栏双语可观测与 HITL 控制台（纯 HTML/CSS/JS）
-├── tests/                              # 82 条确定性 node:test 测试，覆盖 13 个套件（无需 API Key）
+│   ├── server.ts          (1207)       # 原生 node:http 多会话 SSE 服务端、TTL 混合重建、CSRF 与异步 HITL
+│   └── dashboard.ts       (2310)       # 零构建三栏双语可观测与 HITL 控制台（纯 HTML/CSS/JS）
+├── tests/                              # 85 条确定性 node:test 测试，覆盖 13 个套件（无需 API Key）
 │   ├── planb.test.ts        (30)       # 预热、原子切换、阻塞遥测、取消传播、按证据路由及回放
-│   ├── runtime.test.ts      (25)       # 核心不变量、熔断器、Turn-0 AGENTS.md、双协议与 HITL
-│   ├── server.test.ts       (10)       # 多会话 SSE/Last-Event-ID、Steering 锁、CSRF/415/413 与异步 HITL
+│   ├── runtime.test.ts      (27)       # 核心不变量、崩溃孤儿自愈、Turn-1 前缀重建、熔断器与双协议
+│   ├── server.test.ts       (11)       # 多会话 SSE/Last-Event-ID、TTL 混合重建、CSRF/415/413 与异步 HITL
 │   ├── mcp-bridge.test.ts    (5)       # 真实 stdio MCP 握手、-92.2% 前缀降幅、零漂移与 HITL
 │   ├── compaction.test.ts    (4)       # 6 要素 LLM 增量合并、落盘指针护栏与 HTTP 500 降级
 │   ├── grader-negative.test.ts (4)     # Grader 负例单测（拒收空转抄词、幻觉编造与越权）
@@ -155,7 +155,7 @@ mini-release-harness/
 ### 活体规范与归档报告
 
 - **活体领域规范**（新会话按需只读对应域）：[agent-runtime](./openspec/specs/agent-runtime/spec.md) · [release-tools](./openspec/specs/release-tools/spec.md) · [context-compaction](./openspec/specs/context-compaction/spec.md) · [mcp-lazy-loading](./openspec/specs/mcp-lazy-loading/spec.md) · [offline-dreaming](./openspec/specs/offline-dreaming/spec.md) · [http-sse-dashboard](./openspec/specs/http-sse-dashboard/spec.md) · [eval-harness](./openspec/specs/eval-harness/spec.md)
-- **归档变更与实测报告**（日常默认不读，审计历史时查阅）：[v1 初始架构](./openspec/changes/archive/2026-12-13-bootstrap-v1/proposal.md) · [v3 服务端与控制台](./openspec/changes/archive/2026-12-27-v3-runtime-server-dashboard/proposal.md) · [v3 Plan B 设计](./openspec/changes/archive/2026-12-27-v3-planb-preemptive-compaction-dual-routing/design.md) · [Plan B A/B/C 实测报告](./openspec/changes/archive/2026-12-27-v3-planb-preemptive-compaction-dual-routing/evaluation.md)
+- **归档变更与实测报告**（日常默认不读，审计历史时查阅）：[v1 初始架构](./openspec/changes/archive/2026-12-13-bootstrap-v1/proposal.md) · [v3 服务端与控制台](./openspec/changes/archive/2026-12-27-v3-runtime-server-dashboard/proposal.md) · [v3 Plan B 设计](./openspec/changes/archive/2026-12-27-v3-planb-preemptive-compaction-dual-routing/design.md) · [Plan B A/B/C 实测报告](./openspec/changes/archive/2026-12-27-v3-planb-preemptive-compaction-dual-routing/evaluation.md) · [v3 崩溃自愈与前缀重建](./openspec/changes/archive/2026-12-27-v3-crash-heal-prefix-rebase/proposal.md)
 
 ### 安全红线
 

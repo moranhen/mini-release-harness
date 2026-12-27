@@ -63,13 +63,16 @@ export type SessionStatus = "idle" | "running" | "waiting_hitl" | "error";
 
 export type CompactionMode = "preemptive_swap" | "sync_fallback" | "sync_blocking";
 
+export type PrefixRebaseReason = "cache_ttl_expired" | "memory_upgraded" | "toolset_changed";
+
 export type SessionEventPayload =
-  | { type: "session_meta"; title?: string; workspaceRoot?: string; mode?: string }
+  | { type: "session_meta"; title?: string; workspaceRoot?: string; mode?: string; memoryVersion?: number; toolsetHash?: string }
   | { type: "message"; message: AgentMessage }
   | { type: "usage"; turn: number; usage: UsageStats; prefixHash: string }
   | { type: "compaction"; droppedCount: number; estimatedTokensBefore: number; summary: string; messages: AgentMessage[]; mode?: "preemptive-swap" | "standard"; compactionMode?: CompactionMode; waitMs?: number; compactionStallMs?: number; prewarmTriggered?: boolean }
   | PhaseRoute
   | { type: "prefix_drift"; turn: number; expectedHash: string; actualHash: string }
+  | { type: "prefix_rebased"; turn: number; previousHash: string; newHash: string; reason: PrefixRebaseReason; idleMs?: number; previousMemoryVersion?: number; newMemoryVersion?: number; newToolsetHash?: string }
   | { type: "tool_intercepted"; toolCallId: string; toolName: string; reason: string }
   | { type: "circuit_breaker"; turn: number; toolCallId: string; toolName: string; canonicalArgs: string; consecutiveFailures: number; reason: string }
   | { type: "hitl_required"; approvalId: string; toolCallId: string; toolName: string; args: unknown; reason: string; timeoutMs: number; expiresAt: string }

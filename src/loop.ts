@@ -10,6 +10,14 @@ import { buildUserMessageWithMetadata, canonicalizeTools, computePrefixHash, Pre
 import type { SessionStore } from "./session.js";
 import type { AgentMessage, ArbiterConfig, LLMProvider, LoopResult, PhaseRoute, PreemptiveCompactionConfig, PreToolHook, ToolCall, ToolContext, ToolDef, UsageStats } from "./types.js";
 
+export interface PrefixRebaseOptions {
+  cacheTtlMs?: number;
+  reasonIfChanged?: "memory_upgraded" | "toolset_changed";
+  previousMemoryVersion?: number;
+  newMemoryVersion?: number;
+  newToolsetHash?: string;
+}
+
 export interface AgentLoopOptions {
   provider: LLMProvider;
   staticSystemPrompt: string | (() => string);
@@ -37,6 +45,7 @@ export interface AgentLoopOptions {
   dequeueSteering?: () => string | undefined | Promise<string | undefined>;
   dequeueFollowUp?: () => string | undefined | Promise<string | undefined>;
   prefixDriftMode?: "error" | "warn";
+  prefixRebase?: PrefixRebaseOptions;
   onTurn?: (info: { turn: number; usage: UsageStats; prefixHash: string; latencyMs: number }) => void;
 }
 
@@ -117,6 +126,9 @@ async function runLoop(opts: AgentLoopOptions, scheduler?: PreemptiveCompaction)
   const maxTurns = opts.maxTurns ?? 12, maxConsecutiveToolFailures = opts.maxConsecutiveToolFailures ?? 3, toolTimeoutMs = opts.toolTimeoutMs ?? 30_000, cwd = opts.cwd ?? process.cwd(), sessionId = opts.session?.id ?? "ephemeral";
   const getMeta = () => (typeof opts.runtimeMetadata === "function" ? opts.runtimeMetadata() : opts.runtimeMetadata);
   const getSys = () => (typeof opts.staticSystemPrompt === "function" ? opts.staticSystemPrompt() : opts.staticSystemPrompt);
+  // 必须在 pushMsg(initialPrompt) 追加新消息前读取历史基线与最后事件时间，避免新消息把 idleMs 重置为 0ms
+  let baselineHash = opts.session?.getBaselinePrefixHash(), lastHash = baselineHash ?? "", turns = 0;
+  const lastPriorEventTs = baselineHash ? opts.session?.getLastEventTimestamp() : undefined;
   let messages: AgentMessage[] = opts.session ? opts.session.loadMessages() : [...(opts.messages ?? [])];
   const pushMsg = (message: AgentMessage) => { messages.push(message); opts.session?.append({ type: "message", message }); };
   if (opts.initialPrompt !== undefined) pushMsg(buildUserMessageWithMetadata(opts.initialPrompt, getMeta()));
@@ -125,8 +137,6 @@ async function runLoop(opts: AgentLoopOptions, scheduler?: PreemptiveCompaction)
   let evidence = opts.arbiter ? new GroundingEvidence(opts.initialPrompt ?? historyPrompt()) : undefined;
   const phaseRoutes: PhaseRoute[] = [];
 
-  // 若从已有会话恢复，沿用首轮记录的 baselineHash，跨重启依然能捕获前缀漂移
-  let baselineHash = opts.session?.getBaselinePrefixHash(), lastHash = baselineHash ?? "", turns = 0;
   let lastFailureKey: string | null = null, consecutiveFailures = 0;
   let stopReason: LoopResult["stopReason"] = "completed";
   let probeUsage = sumUsage(), arbiterUsage = sumUsage();
@@ -137,13 +147,32 @@ async function runLoop(opts: AgentLoopOptions, scheduler?: PreemptiveCompaction)
       if (opts.signal?.aborted) { stopReason = "aborted"; break outer; }
       turns++;
       const sysPrompt = getSys(), wireTools = canonicalizeTools(opts.tools), toolMap = new Map(opts.tools.map((t) => [t.name, t]));
-      // 每轮重算静态前缀 sha256：Turn 1 建立基线，Turn 2 起一旦系统提示词或工具列表发生意外漂移立即记审计事件并报错/告警
+      // 每轮重算静态前缀 sha256：Turn 1 仅在合法跨重启策略下允许显式 prefix_rebased，Turn 2+ 及未授权变更一律触发 prefix_drift
       lastHash = computePrefixHash(sysPrompt, wireTools);
       if (!baselineHash) baselineHash = lastHash;
       else if (lastHash !== baselineHash) {
-        opts.session?.append({ type: "prefix_drift", turn: turns, expectedHash: baselineHash, actualHash: lastHash });
-        const err = new PrefixDriftError(baselineHash, lastHash, turns);
-        if (opts.prefixDriftMode === "warn") console.warn(`[WARN] ${err.message}`); else throw err;
+        const rebase = turns === 1 ? opts.prefixRebase : undefined;
+        const idleMs = lastPriorEventTs !== undefined ? Math.max(0, Date.now() - lastPriorEventTs) : undefined;
+        const ttlExpired = rebase?.cacheTtlMs !== undefined && idleMs !== undefined && idleMs >= rebase.cacheTtlMs;
+        const rebaseReason = rebase?.reasonIfChanged ?? (ttlExpired ? "cache_ttl_expired" : undefined);
+        if (rebaseReason) {
+          opts.session?.append({
+            type: "prefix_rebased",
+            turn: turns,
+            previousHash: baselineHash,
+            newHash: lastHash,
+            reason: rebaseReason,
+            ...(idleMs !== undefined ? { idleMs } : {}),
+            ...(rebase?.previousMemoryVersion !== undefined ? { previousMemoryVersion: rebase.previousMemoryVersion } : {}),
+            ...(rebase?.newMemoryVersion !== undefined ? { newMemoryVersion: rebase.newMemoryVersion } : {}),
+            ...(rebase?.newToolsetHash !== undefined ? { newToolsetHash: rebase.newToolsetHash } : {}),
+          });
+          baselineHash = lastHash;
+        } else {
+          opts.session?.append({ type: "prefix_drift", turn: turns, expectedHash: baselineHash, actualHash: lastHash });
+          const err = new PrefixDriftError(baselineHash, lastHash, turns);
+          if (opts.prefixDriftMode === "warn") console.warn(`[WARN] ${err.message}`); else throw err;
+        }
       }
 
       const turnStartedAt = performance.now();

@@ -23,7 +23,7 @@ import {
   parseOptionalTemp,
   transformMessages,
 } from "../src/provider.js";
-import { SessionStore } from "../src/session.js";
+import { ORPHAN_TOOL_RESULT_CONTENT, SessionStore } from "../src/session.js";
 import {
   composeSystemPromptWithAgentsGuide,
   createDefaultTools,
@@ -529,6 +529,114 @@ describe("session.ts — append-only JSONL, slicing, and checkpoint resume", () 
     assert.equal(next.index, 4);
     assert.equal(store2.loadMessages().length, 4);
   });
+
+  it("heals crash-orphan tool_calls read-only in loadMessages() across trailing, parallel-partial, mid-history, and post-compaction cases", () => {
+    const sessDir = path.join(tmpRoot, "sessions-orphan-heal");
+
+    // (a) Single trailing orphan tool_call at EOF + non-mutation & idempotency checks
+    const sTrailing = new SessionStore("orphan-trailing", sessDir);
+    sTrailing.append({ type: "message", message: { role: "user", content: "Inspect diff" } });
+    sTrailing.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: null,
+        tool_calls: [{ id: "tc_trail_1", name: "collect_release_context", arguments: "{}" }],
+      },
+    });
+    const rawBefore = readFileSync(sTrailing.filePath, "utf8");
+    const healed1 = sTrailing.loadMessages();
+    const healed2 = sTrailing.loadMessages();
+    assert.equal(readFileSync(sTrailing.filePath, "utf8"), rawBefore, "loadMessages() must NEVER mutate JSONL on disk");
+    assert.deepEqual(healed1, healed2, "loadMessages() healing must be 100% idempotent");
+    assert.equal(healed1.length, 3);
+    assert.deepEqual(healed1[2], {
+      role: "tool",
+      tool_call_id: "tc_trail_1",
+      name: "collect_release_context",
+      synthetic: true,
+      content: ORPHAN_TOOL_RESULT_CONTENT,
+    });
+    // Strict provider pairing invariant preserved (transformMessages does not inject any extra message)
+    assert.equal(transformMessages(healed1).length, healed1.length);
+
+    // (b) Parallel partial crash: 3 tool_calls where only #2 completed out-of-order before crash
+    const sParallel = new SessionStore("orphan-parallel", sessDir);
+    sParallel.append({ type: "message", message: { role: "user", content: "Parallel checks" } });
+    sParallel.append({
+      type: "message",
+      message: {
+        role: "assistant",
+        content: null,
+        tool_calls: [
+          { id: "p_1", name: "read_file", arguments: '{"path":"a.ts"}' },
+          { id: "p_2", name: "grep_files", arguments: '{"query":"TODO"}' },
+          { id: "p_3", name: "collect_release_context", arguments: "{}" },
+        ],
+      },
+    });
+    sParallel.append({ type: "message", message: { role: "tool", tool_call_id: "p_2", name: "grep_files", content: "found 1" } });
+    const rawParallelBefore = readFileSync(sParallel.filePath, "utf8");
+    const healedParallel = sParallel.loadMessages();
+    assert.equal(readFileSync(sParallel.filePath, "utf8"), rawParallelBefore);
+    assert.equal(healedParallel.length, 5);
+    assert.equal(healedParallel[2]!.tool_call_id, "p_2");
+    assert.equal(healedParallel[2]!.content, "found 1");
+    assert.equal(healedParallel[2]!.synthetic, undefined);
+    // Missing p_1 and p_3 inserted in original order with Fail-Closed message
+    assert.equal(healedParallel[3]!.tool_call_id, "p_1");
+    assert.equal(healedParallel[3]!.name, "read_file");
+    assert.equal(healedParallel[3]!.synthetic, true);
+    assert.equal(healedParallel[3]!.content, ORPHAN_TOOL_RESULT_CONTENT);
+    assert.equal(healedParallel[4]!.tool_call_id, "p_3");
+    assert.equal(healedParallel[4]!.name, "collect_release_context");
+    assert.equal(healedParallel[4]!.synthetic, true);
+    assert.equal(healedParallel[4]!.content, ORPHAN_TOOL_RESULT_CONTENT);
+    assert.equal(transformMessages(healedParallel).length, healedParallel.length);
+
+    // (c) Mid-history orphan followed by a resumed user message + (d) post-compaction orphan
+    const sMid = new SessionStore("orphan-mid-compaction", sessDir);
+    sMid.append({
+      type: "compaction",
+      droppedCount: 4,
+      estimatedTokensBefore: 3000,
+      summary: "compacted",
+      messages: [
+        { role: "user", content: "<compacted_context>summary</compacted_context>" },
+        {
+          role: "assistant",
+          content: null,
+          tool_calls: [
+            { id: "m_1", name: "read_file", arguments: "{}" },
+            { id: "m_2", name: "grep_files", arguments: "{}" },
+          ],
+        },
+        { role: "tool", tool_call_id: "m_1", name: "read_file", content: "ok" },
+      ],
+    });
+    sMid.append({ type: "message", message: { role: "user", content: "Resumed after crash" } });
+    const healedMid = sMid.loadMessages();
+    assert.equal(healedMid.length, 5);
+    assert.equal(healedMid[2]!.tool_call_id, "m_1");
+    assert.equal(healedMid[3]!.role, "tool");
+    assert.equal(healedMid[3]!.tool_call_id, "m_2");
+    assert.equal(healedMid[3]!.synthetic, true);
+    assert.equal(healedMid[3]!.content, ORPHAN_TOOL_RESULT_CONTENT);
+    assert.equal(healedMid[4]!.role, "user");
+    assert.equal(healedMid[4]!.content, "Resumed after crash");
+    assert.equal(transformMessages(healedMid).length, healedMid.length);
+
+    // (e) Valid history remains 100% untouched byte-for-byte
+    const sValid = new SessionStore("valid-history", sessDir);
+    const validMsgs: AgentMessage[] = [
+      { role: "user", content: "hello" },
+      { role: "assistant", content: null, tool_calls: [{ id: "v_1", name: "read_file", arguments: "{}" }] },
+      { role: "tool", tool_call_id: "v_1", name: "read_file", content: "result" },
+      { role: "assistant", content: "done" },
+    ];
+    for (const m of validMsgs) sValid.append({ type: "message", message: m });
+    assert.deepEqual(sValid.loadMessages(), validMsgs);
+  });
 });
 
 describe("loop.ts — dual-layer agentLoop invariants", () => {
@@ -791,6 +899,100 @@ describe("loop.ts — dual-layer agentLoop invariants", () => {
         }),
       PrefixDriftError,
     );
+  });
+
+  it("rebases prefix explicitly on Turn 1 when TTL expired or upgrade authorized, while strictly throwing on within-TTL unexplained drift and Turn 2+ drift", async () => {
+    const sessDir = path.join(tmpRoot, "sessions-rebase-loop");
+    const echoTool: ToolDef<{ v: string }> = {
+      name: "echo",
+      description: "Echo",
+      parameters: z.object({ v: z.string() }),
+      execute: ({ v }) => v,
+    };
+
+    // 1. Run 1 establishes initial baseline H1
+    const sess = new SessionStore("rebase-ttl", sessDir);
+    const r1 = await agentLoop({
+      provider: new MockReplayProvider([{ message: { role: "assistant", content: "turn1-ok" }, usage: makeUsage({ promptTokens: 200 }) }]),
+      staticSystemPrompt: "STATIC_V1",
+      tools: [echoTool],
+      initialPrompt: "First run",
+      session: sess,
+    });
+    const hashV1 = r1.prefixHash;
+    assert.equal(sess.getBaselinePrefixHash(), hashV1);
+
+    // 2. Within TTL with unexplained change STILL throws PrefixDriftError (no rebase emitted)
+    await assert.rejects(
+      () =>
+        agentLoop({
+          provider: new MockReplayProvider([{ message: { role: "assistant", content: "unreachable" }, usage: makeUsage() }]),
+          staticSystemPrompt: "STATIC_V2_UNEXPLAINED",
+          tools: [echoTool],
+          initialPrompt: "Second run within TTL",
+          session: new SessionStore("rebase-ttl", sessDir),
+          prefixRebase: { cacheTtlMs: 600_000 },
+        }),
+      PrefixDriftError,
+    );
+    assert.equal(sess.getEvents().filter((e) => e.type === "prefix_rebased").length, 0);
+    assert.equal(sess.getEvents().filter((e) => e.type === "prefix_drift").length, 1);
+
+    // 3. Backdate all prior event timestamps by 15 minutes so idleMs >= cacheTtlMs BEFORE Turn-1 user message is appended
+    const oldIso = new Date(Date.now() - 15 * 60_000).toISOString();
+    const backdated = readFileSync(sess.filePath, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.stringify({ ...(JSON.parse(line) as Record<string, unknown>), ts: oldIso }))
+      .join("\n") + "\n";
+    writeFileSync(sess.filePath, backdated, "utf8");
+
+    // Resume after TTL expiration with multi-turn tool call -> Turn 1 rebases to H2, Turn 2 validates against H2
+    const sessRebased = new SessionStore("rebase-ttl", sessDir);
+    const r2 = await agentLoop({
+      provider: new MockReplayProvider([
+        { message: { role: "assistant", content: null, tool_calls: [{ id: "rb_1", name: "echo", arguments: '{"v":"hi"}' }] }, usage: makeUsage({ promptTokens: 300 }) },
+        { message: { role: "assistant", content: "rebased-turn2-ok" }, usage: makeUsage({ promptTokens: 350, cachedTokens: 280 }) },
+      ]),
+      staticSystemPrompt: "STATIC_V2_TTL",
+      tools: [echoTool],
+      initialPrompt: "Resumed after TTL",
+      session: sessRebased,
+      prefixRebase: { cacheTtlMs: 10 * 60_000 },
+    });
+    assert.equal(r2.finalText, "rebased-turn2-ok");
+    const hashV2 = r2.prefixHash;
+    assert.notEqual(hashV2, hashV1);
+    const rebasedEvents = sessRebased.getEvents().filter((e) => e.type === "prefix_rebased");
+    assert.equal(rebasedEvents.length, 1);
+    assert.equal(rebasedEvents[0]!.reason, "cache_ttl_expired");
+    assert.equal(rebasedEvents[0]!.previousHash, hashV1);
+    assert.equal(rebasedEvents[0]!.newHash, hashV2);
+    assert.ok((rebasedEvents[0]!.idleMs ?? 0) >= 10 * 60_000);
+    // Baseline & metrics now reflect H2 (State-Machine Continuity)
+    assert.equal(sessRebased.getBaselinePrefixHash(), hashV2);
+    assert.equal(sessRebased.getMetrics().baselinePrefixHash, hashV2);
+
+    // 4. In-run Turn 2+ drift ALWAYS throws PrefixDriftError EVEN WHEN prefixRebase is configured with cacheTtlMs: 0 + reasonIfChanged!
+    let turnPromptCalls = 0;
+    const sessInRun = new SessionStore("rebase-inrun-guard", sessDir);
+    await assert.rejects(
+      () =>
+        agentLoop({
+          provider: new MockReplayProvider([
+            { message: { role: "assistant", content: null, tool_calls: [{ id: "ir_1", name: "echo", arguments: '{"v":"x"}' }] }, usage: makeUsage() },
+            { message: { role: "assistant", content: "unreachable" }, usage: makeUsage() },
+          ]),
+          staticSystemPrompt: () => (++turnPromptCalls === 1 ? "STATIC_TURN_1" : "STATIC_TURN_2_MUTATED"),
+          tools: [echoTool],
+          initialPrompt: "Test Turn 2 drift guard",
+          session: sessInRun,
+          prefixRebase: { cacheTtlMs: 0, reasonIfChanged: "memory_upgraded", previousMemoryVersion: 1, newMemoryVersion: 2 },
+        }),
+      (err: unknown) => err instanceof PrefixDriftError && err.turn === 2,
+    );
+    assert.equal(sessInRun.getEvents().filter((e) => e.type === "prefix_rebased").length, 0);
+    assert.equal(sessInRun.getEvents().filter((e) => e.type === "prefix_drift").length, 1);
   });
 
   it("feeds Zod schema validation errors back as tool_result so the LLM can self-correct", async () => {

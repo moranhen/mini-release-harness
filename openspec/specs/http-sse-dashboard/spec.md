@@ -55,7 +55,15 @@ High-risk tool calls inside `HarnessServer` SHALL suspend via an async `PreToolH
 #### Scenario: Recovering session history and baseline prefix across server restart
 - **WHEN** a new `HarnessServer` starts pointing to an existing `sessionsDir`
 - **THEN** previously persisted sessions SHALL appear in `GET /api/sessions` with restored token/cache/P95 metrics
-- **AND** sending a follow-up message to a persisted session SHALL load prior messages and Turn 1's baseline `prefixHash` with `0` unexpected prefix drifts.
+- **AND** sending a follow-up message to a persisted session SHALL load prior messages (healing any crash-orphan `tool_calls` read-only) and the latest effective baseline `prefixHash` with `0` unexpected prefix drifts.
+
+#### Scenario: Snapshot-per-Session + TTL hybrid rebase policy across restarts
+- **WHEN** `HarnessServer` creates a session via `POST /api/sessions`
+- **THEN** it SHALL record the current `memoryVersion` (if a snapshot exists) and canonical `toolsetHash` in `session_meta`
+- **AND** when resuming an existing session within `cacheTtlMs` (default `600_000` ms) whose pinned `memoryVersion` snapshot still exists on disk and whose `toolsetHash` matches, it SHALL keep loading that pinned snapshot with `0` drift and `0` rebase
+- **AND** when `idleMs >= cacheTtlMs` OR the pinned snapshot file is missing, it SHALL upgrade to the latest snapshot and authorize Turn-1 `prefix_rebased` (`"memory_upgraded"` if version changed, else `"cache_ttl_expired"`)
+- **AND** when the server's `toolsetHash` differs from the latest recorded `toolsetHash`, it SHALL authorize Turn-1 `prefix_rebased` (`"toolset_changed"`, recording `newToolsetHash`)
+- **AND** within `cacheTtlMs` with identical `memoryVersion` and `toolsetHash` (such as an unexpected external `AGENTS.md` edit while cache is hot), it SHALL strictly fire `prefix_drift` / `PrefixDriftError`.
 
 ---
 
@@ -72,10 +80,10 @@ High-risk tool calls inside `HarnessServer` SHALL suspend via an async `PreToolH
 - **THEN** the dashboard's Markdown renderer SHALL HTML-escape all raw HTML characters (`&`, `<`, `>`, `"`, `'`) FIRST before applying Markdown formatting
 - **AND** SHALL allow links ONLY for `http://` and `https://` schemes, neutralizing all `<script>`, `<img onerror>`, and `javascript:` payloads while cleanly rendering valid Markdown structures.
 
-### Requirement: Phase routing in the SSE inspector
-The dashboard SHALL display `phase_route` telemetry on live delivery and replay.
+### Requirement: Phase routing and prefix rebase in the SSE inspector
+The dashboard SHALL display `phase_route` and `prefix_rebased` telemetry on live delivery and replay.
 
-#### Scenario: Receive a routing audit event
-- **WHEN** an SSE event describes a phase decision
-- **THEN** the inspector SHALL show escaped model labels, status, latency and available Arbiter tokens
+#### Scenario: Receive a routing or prefix rebase audit event
+- **WHEN** an SSE event describes a phase decision (`phase_route`) or an authorized cross-restart prefix rebase (`prefix_rebased`)
+- **THEN** the inspector SHALL subscribe to both event types, show escaped model labels/status/latency/Arbiter tokens for `phase_route`, and render `prefix_rebased` as an amber/info notice (`PREFIX REBASED · reason=... · old -> new`) distinct from the red `PREFIX DRIFT ALERT`
 - **AND** SHALL refresh session metrics and distinguish the Probe-only cost estimate.

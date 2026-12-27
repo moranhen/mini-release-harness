@@ -19,9 +19,15 @@ The runtime SHALL strictly separate `staticSystemPrompt` from dynamic runtime me
 - **AND** `computePrefixHash()` SHALL produce the exact same `sha256` digest.
 
 #### Scenario: Unexpected prefix drift on Turn 2 or after session resume
-- **WHEN** the computed prefix `sha256` on Turn 2+ (or on a resumed session) differs from Turn 1's baseline hash
+- **WHEN** the computed prefix `sha256` on Turn 2+ (or on a resumed session without an authorized Turn-1 rebase) differs from the effective baseline hash
 - **THEN** the runtime SHALL append a `prefix_drift` event to `SessionStore`
 - **AND** SHALL throw `PrefixDriftError` by default (or emit a warning when `prefixDriftMode` is `"warn"`).
+
+#### Scenario: Explicit cross-restart Turn-1 `prefix_rebased` vs. strict Turn 2+ drift protection
+- **WHEN** a resumed session computes a different prefix `sha256` on Turn 1 and `opts.prefixRebase` authorizes rebase via `reasonIfChanged` (`"memory_upgraded"` or `"toolset_changed"`) or expired `cacheTtlMs` (`idleMs >= cacheTtlMs`, computed from `getLastEventTimestamp()` before appending the new Turn-1 user message)
+- **THEN** the runtime SHALL append a `prefix_rebased` event (`turn`, `previousHash`, `newHash`, `reason`, optional `idleMs`, `previousMemoryVersion`, `newMemoryVersion`, `newToolsetHash`) without incrementing `prefixDriftCount`
+- **AND** SHALL update the active `baselineHash` to `newHash` so Turn 2 and future reloads compare against the rebased state
+- **AND** on Turn 2+ (`turns >= 2`), the runtime MUST NEVER rebase and SHALL always emit `prefix_drift` / throw `PrefixDriftError` on any prefix mismatch.
 
 ---
 
@@ -112,8 +118,14 @@ The runtime SHALL strictly separate `staticSystemPrompt` from dynamic runtime me
 #### Scenario: Slicing events, incremental SSE replay, and resuming from disk
 - **WHEN** a new `SessionStore` instance opens an existing `sessions/<id>.jsonl`
 - **THEN** `getEvents(fromIndex, toIndex)` SHALL return the requested index slice and `getEventsAfter(afterSeq)` SHALL return all persisted events with `seq > afterSeq`
-- **AND** `loadMessages()` SHALL reconstruct the latest message buffer (honoring `compaction` checkpoints)
-- **AND** `getBaselinePrefixHash()` SHALL recover Turn 1's `prefixHash` while continuing sequential `index` and `seq` numbering on subsequent appends.
+- **AND** `loadMessages()` SHALL reconstruct the latest message buffer (honoring `compaction` checkpoints) and heal any unmatched `assistant.tool_calls` read-only without mutating the JSONL file on disk
+- **AND** `getBaselinePrefixHash()` and `getSessionMeta()` SHALL recover the latest effective `prefixHash`, `memoryVersion`, and `toolsetHash` across `session_meta`, `usage`, and `prefix_rebased` events while continuing sequential `index` and `seq` numbering on subsequent appends.
+
+#### Scenario: Read-only crash-orphan `tool_call` self-healing
+- **WHEN** a persisted session ended after writing an `assistant` message with `tool_calls` but before writing all matching `role: "tool"` results (single trailing orphan, out-of-order partial parallel batch, mid-history orphan before a resumed `user` message, or post-compaction orphan)
+- **THEN** `SessionStore.loadMessages()` SHALL run `healOrphanToolCalls()` on the final reconstructed `messages[]` after applying `compaction` checkpoints and subsequent `message` events
+- **AND** for every missing `tool_call_id` not present in the contiguous `role: "tool"` block immediately following that `assistant` message, it SHALL deterministically insert a Fail-Closed synthetic `tool` message (`synthetic: true`, content `"Interrupted: previous run ended before this tool completed (execution state unknown; do not assume success)."`) in original `tool_calls` order
+- **AND** valid histories SHALL remain untouched byte-for-byte, repeated `loadMessages()` calls SHALL be 100% idempotent, and the append-only JSONL file on disk MUST NOT be mutated.
 
 ---
 
