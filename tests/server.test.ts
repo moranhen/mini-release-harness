@@ -8,7 +8,7 @@ import vm from "node:vm";
 import { z } from "zod";
 import { renderDashboardHtml } from "../src/dashboard.js";
 import { makeUsage, MockReplayProvider } from "../src/provider.js";
-import { createHarnessServer, type HarnessServer, type SessionDetailResponse } from "../src/server.js";
+import { createHarnessServer, createInteractiveMockProvider, type HarnessServer, type SessionDetailResponse } from "../src/server.js";
 import type { SessionEvent, SessionSummary, ToolDef } from "../src/types.js";
 
 const tmpRoot = mkdtempSync(path.join(tmpdir(), "mini-release-harness-server-test-"));
@@ -1307,11 +1307,13 @@ describe("server.ts — Native HTTP/SSE Multi-Session Server, Async HITL & Obser
         renderSafeMarkdown: (md: string) => string;
         isLegacySession: (s: Record<string, unknown>) => boolean;
         setCurrentPrefixHash: (h: string | null) => void;
+        setServerWorkspaceRoot: (w: string | null) => void;
       };
       assert.equal(typeof hooks?.renderSafeMarkdown, "function");
       assert.equal(typeof hooks?.isLegacySession, "function");
+      assert.equal(typeof hooks?.setServerWorkspaceRoot, "function");
 
-      // 1. XSS defense tests: <script>, <img onerror>, javascript: / data: links, attribute breakouts
+      // 1. XSS defense & attribute integrity tests: <script>, <img onerror>, javascript:/data: links, code-in-URL breakout, emphasis-vs-href/target="_blank"
       const xssInput = [
         "<script>alert(1)</script>",
         "<img src=x onerror=alert(1)>",
@@ -1319,6 +1321,8 @@ describe("server.ts — Native HTTP/SSE Multi-Session Server, Async HITL & Obser
         "[upper](JAVASCRIPT:alert(2))",
         "[data](data:text/html,<script>alert(3)</script>)",
         '[quote](https://example.com/"onclick="alert(4))',
+        "[code-url](https://a.com/`x`)",
+        "[nul-forge](https://a.com/\u0000CODE0\u0000)",
       ].join("\n\n");
       const xssHtml = hooks.renderSafeMarkdown(xssInput);
       assert.equal(xssHtml.includes("<script>"), false, "Raw <script> tag must be escaped");
@@ -1326,18 +1330,30 @@ describe("server.ts — Native HTTP/SSE Multi-Session Server, Async HITL & Obser
       assert.equal(/href\s*=\s*["']?\s*javascript:/i.test(xssHtml), false, "javascript: href must be blocked");
       assert.equal(/href\s*=\s*["']?\s*data:/i.test(xssHtml), false, "data: href must be blocked");
       assert.equal(/\sonerror\s*=/.test(xssHtml.replace(/&lt;img[^&]*&gt;/g, "")), false, "No executable onerror attribute");
+      assert.equal(xssHtml.includes('href="https://a.com/<code'), false, "Inline code placeholder must never enter href");
       assert.ok(xssHtml.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
       assert.ok(xssHtml.includes("&lt;img src=x onerror=alert(1)&gt;"));
       assert.ok(xssHtml.includes("md-blocked-link"));
       assert.ok(xssHtml.includes("&quot;onclick=&quot;"), "Quotes inside URLs must stay HTML-escaped");
 
-      // 2. Valid Markdown rendering tests: headings, bold, italic, snake_case preservation, inline/fenced code, lists, blockquote, tables, safe links
+      // Link emphasis isolation: URLs with _..._ or trailing _ must never corrupt href or target="_blank"
+      const linkEdgeHtml = hooks.renderSafeMarkdown(
+        "[docs](https://a.com/_foo_/_bar_) · [x_](https://a.com) · [a](https://a.com) [b](https://b.com) c_ · [`read_file`](https://a.com/ref)",
+      );
+      assert.ok(linkEdgeHtml.includes('href="https://a.com/_foo_/_bar_" target="_blank" rel="noopener noreferrer">docs</a>'));
+      assert.ok(linkEdgeHtml.includes('href="https://a.com" target="_blank" rel="noopener noreferrer">x_</a>'));
+      assert.ok(linkEdgeHtml.includes('href="https://b.com" target="_blank" rel="noopener noreferrer">b</a> c_'));
+      assert.ok(linkEdgeHtml.includes('href="https://a.com/ref" target="_blank" rel="noopener noreferrer"><code class="md-inline-code">read_file</code></a>'));
+      assert.equal(linkEdgeHtml.includes('target="<em>blank'), false, 'target="_blank" must never be corrupted by _ emphasis');
+      assert.equal(linkEdgeHtml.includes("https://a.com/<em>"), false, "href must never be corrupted by _ emphasis");
+
+      // 2. Valid Markdown rendering tests: headings, bold, nested bold+italic, snake_case, inline/fenced code, lists, blockquote, tables (including pipe in inline code), safe links
       const mdInput = [
         "# 一级标题",
         "## 二级标题",
         "### 三级标题",
         "",
-        "支持 **粗体文本**、*斜体文本*、`collect_release_context` 与裸标识符 publish_release_draft，以及 [安全文档](https://example.com/docs?a=1&b=2)。",
+        "支持 **粗体文本**、**bold with *italic* inside**、*斜体文本*、`collect_release_context` 与裸标识符 publish_release_draft，以及 [安全文档](https://example.com/docs?a=1&b=2)。",
         "",
         "> 引用提示：静态前缀不可变。",
         "",
@@ -1347,9 +1363,9 @@ describe("server.ts — Native HTTP/SSE Multi-Session Server, Async HITL & Obser
         "1. 有序项 1",
         "2. 有序项 2",
         "",
-        "| 模块 | 状态 |",
-        "| --- | --- |",
-        "| `server.ts` | **通过** |",
+        "| 模块 | 表达式 | 状态 |",
+        "| --- | --- | --- |",
+        "| `server.ts` | `a | b` | **通过** |",
         "",
         "```ts",
         "const html = \"<b>escaped inside code</b>\";",
@@ -1360,6 +1376,7 @@ describe("server.ts — Native HTTP/SSE Multi-Session Server, Async HITL & Obser
       assert.ok(mdHtml.includes('<h2 class="md-h2">二级标题</h2>'));
       assert.ok(mdHtml.includes('<h3 class="md-h3">三级标题</h3>'));
       assert.ok(mdHtml.includes("<strong>粗体文本</strong>"));
+      assert.ok(mdHtml.includes("<strong>bold with <em>italic</em> inside</strong>"));
       assert.ok(mdHtml.includes("<em>斜体文本</em>"));
       assert.ok(mdHtml.includes("publish_release_draft"), "Snake_case identifiers must not be mangled into <em>");
       assert.equal(mdHtml.includes("publish<em>release</em>draft"), false);
@@ -1369,20 +1386,97 @@ describe("server.ts — Native HTTP/SSE Multi-Session Server, Async HITL & Obser
       assert.ok(mdHtml.includes('<ul class="md-list"><li>无序项 A</li><li>无序项 B</li></ul>'));
       assert.ok(mdHtml.includes('<ol class="md-list"><li>有序项 1</li><li>有序项 2</li></ol>'));
       assert.ok(mdHtml.includes('<table class="md-table">'));
-      assert.ok(mdHtml.includes("<th>模块</th><th>状态</th>"));
+      assert.ok(mdHtml.includes("<th>模块</th><th>表达式</th><th>状态</th>"));
+      assert.ok(mdHtml.includes('<td><code class="md-inline-code">a | b</code></td>'), "Pipe inside inline code must not split table cells");
       assert.ok(mdHtml.includes('<pre class="md-code-block"><code data-lang="ts">'));
       assert.ok(mdHtml.includes("&lt;b&gt;escaped inside code&lt;/b&gt;"));
 
-      // 3. Legacy session classification cleanly isolates stale / drifted / old CLI sessions
+      // 3. Legacy session classification cleanly isolates stale / drifted / old CLI sessions while keeping valid sub-workspace sessions current
+      hooks.setServerWorkspaceRoot("/ws");
       hooks.setCurrentPrefixHash("aaaa1111");
       assert.equal(hooks.isLegacySession({ sessionId: "smoke-mcp-live", status: "idle", prefixHash: "bbbb2222", prefixDriftCount: 0 }), true);
       assert.equal(hooks.isLegacySession({ sessionId: "sess_drifted", workspaceRoot: "/ws", status: "idle", prefixHash: "aaaa1111", prefixDriftCount: 1 }), true);
+      assert.equal(hooks.isLegacySession({ sessionId: "sess_old_same_ws", workspaceRoot: "/ws", status: "idle", prefixHash: "bbbb2222", prefixDriftCount: 0 }), true);
+      assert.equal(hooks.isLegacySession({ sessionId: "sess_sub_ws", workspaceRoot: "/ws/sub", status: "idle", prefixHash: "other999", prefixDriftCount: 0 }), false);
       assert.equal(hooks.isLegacySession({ sessionId: "sess_fresh", workspaceRoot: "/ws", status: "idle", prefixHash: null, prefixDriftCount: 0 }), false);
       assert.equal(hooks.isLegacySession({ sessionId: "sess_current", workspaceRoot: "/ws", status: "idle", prefixHash: "aaaa1111", prefixDriftCount: 0 }), false);
+
+      // Verify selectToken generation guard and chat-empty-hint wiring exist in served script
+      assert.ok(scriptMatch[1].includes("selectToken"));
+      assert.ok(scriptMatch[1].includes("chat-empty-hint"));
 
       // Direct renderDashboardHtml call escapes modeLabel cleanly
       const escapedModeHtml = renderDashboardHtml({ modeLabel: '<script>x</script>' });
       assert.equal(escapedModeHtml.includes('<span class="pill pill-sky" id="modeBadge"><script>'), false);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("createInteractiveMockProvider evaluates steering strictly per-run (multi-turn PR -> Warroom HITL works without false steering)", async () => {
+    const workspace = path.join(tmpRoot, "ws-mock-multi");
+    const sessionsDir = path.join(tmpRoot, "sessions-mock-multi");
+    mkdirSync(path.join(workspace, "skills"), { recursive: true });
+    writeFileSync(path.join(workspace, "skills/pr-review.md"), "# PR SOP\n", "utf8");
+    writeFileSync(path.join(workspace, "skills/release-warroom.md"), "# Warroom SOP\n", "utf8");
+
+    const server = createHarnessServer({
+      port: 0,
+      workspaceRoot: workspace,
+      sessionsDir,
+      modeLabel: "mock",
+      hitlTimeoutMs: 10_000,
+      provider: createInteractiveMockProvider({ delayMs: 25 }),
+    });
+
+    try {
+      const { url } = await server.listen(0);
+      await fetch(`${url}/api/sessions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId: "mock-reuse", title: "Multi-turn Mock Reuse" }),
+      });
+
+      // Run 1: PR review finishes cleanly without HITL
+      const r1 = await fetch(`${url}/api/sessions/mock-reuse/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "请加载 skills/pr-review.md，做只读 PR review。" }),
+      });
+      assert.equal(r1.status, 202);
+      const d1 = await waitFor(async () => {
+        const d = (await (await fetch(`${url}/api/sessions/mock-reuse`)).json()) as SessionDetailResponse;
+        return d.status === "idle" && d.metrics.turnCount === 2 ? d : false;
+      });
+      assert.ok(d1.messages.some((m) => m.role === "assistant" && (m.content ?? "").includes("只读 PR 风险评审报告")));
+
+      // Run 2 on the SAME session: Warroom must trigger real Async HITL (NOT falsely trigger Steering!)
+      const sse = openSseStream(`${url}/api/sessions/mock-reuse/events`, { lastEventId: d1.lastSeq });
+      await sse.connected;
+
+      const r2 = await fetch(`${url}/api/sessions/mock-reuse/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: "请加载 skills/release-warroom.md，准备发版草稿 release draft。" }),
+      });
+      assert.equal(r2.status, 202);
+
+      const hitlEv = await sse.waitForEvent((e) => e.event === "hitl_required");
+      assert.equal(hitlEv.data.type, "hitl_required");
+      assert.equal(hitlEv.data.toolName, "publish_release_draft");
+
+      const denyRes = await fetch(`${url}/api/sessions/mock-reuse/hitl/${hitlEv.data.approvalId}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ approved: false, reason: "Denied in multi-turn mock test" }),
+      });
+      assert.equal(denyRes.status, 200);
+      await sse.waitForEvent((e) => e.event === "run_completed");
+      sse.close();
+
+      const d2 = (await (await fetch(`${url}/api/sessions/mock-reuse`)).json()) as SessionDetailResponse;
+      assert.equal(d2.status, "idle");
+      assert.ok(d2.messages.some((m) => m.role === "assistant" && (m.content ?? "").includes("发版评估与 HITL 审批报告")));
     } finally {
       await server.close();
     }

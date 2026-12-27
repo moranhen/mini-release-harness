@@ -280,13 +280,18 @@ export function createInteractiveMockProvider(opts: { delayMs?: number } = {}): 
     const isPrOnly = (/\b(pr|pull request|review)\b/.test(lower) || /评审/.test(prompt))
       && !/\b(release|warroom|publish|draft)\b/.test(lower)
       && !/发版|草稿/.test(prompt);
-    const hasSteeringInReq = (messages: Array<{ role: string; content: string | null }>) =>
-      messages.some((m) => m.role === "tool" && (m.content ?? "").includes("Skipped due to user steering"))
-      || messages.filter((m) => m.role === "user").length >= 2;
+    // 仅检测本轮 Run 期间（Turn 1 之后）新增的 steering/user 增量消息，避免同一会话多轮复用或历史 steering 误伤后续演示的 HITL 流程
+    let turn1MsgLen: number | null = null;
+    const hasSteeringInReq = (messages: Array<{ role: string; content: string | null }>) => {
+      if (turn1MsgLen === null) return false;
+      const delta = messages.slice(turn1MsgLen);
+      return delta.some((m) => (m.role === "tool" && (m.content ?? "").includes("Skipped due to user steering")) || m.role === "user");
+    };
 
     if (isPrOnly) {
       return new MockReplayProvider([
         async (req) => {
+          turn1MsgLen = req.messages.length;
           await pause(req.signal);
           return {
             message: {
@@ -348,6 +353,7 @@ export function createInteractiveMockProvider(opts: { delayMs?: number } = {}): 
 
     return new MockReplayProvider([
       async (req) => {
+        turn1MsgLen = req.messages.length;
         await pause(req.signal);
         return {
           message: {

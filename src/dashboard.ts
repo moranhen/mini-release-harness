@@ -1204,8 +1204,10 @@ export function renderDashboardHtml(opts: DashboardRenderOptions = {}): string {
   const state = {
     sessions: [],
     currentPrefixHash: null,
+    serverWorkspaceRoot: null,
     activeId: null,
     activeDetail: null,
+    selectToken: 0,
     sse: null,
     lastSeq: 0,
     seenSeqs: new Set(),
@@ -1231,9 +1233,19 @@ export function renderDashboardHtml(opts: DashboardRenderOptions = {}): string {
   }
 
   // 零依赖 XSS-Safe Markdown 渲染器：
-  // 1) 所有原始输入先经过 esc() 转义 & < > " '，彻底阻断 <script>、<img onerror> 等 HTML 注入；
-  // 2) 链接严格白名单放行 http:// 与 https://，拒绝 javascript: / data: / vbscript: 等危险协议；
-  // 3) 支持标题、粗体、斜体（保护 snake_case 标识符）、行内代码、代码块、无序/有序列表、表格、引用块。
+  // 1) 所有原始输入先剥离 NUL 并全量 esc() 转义 & < > " '，彻底阻断 <script>、<img onerror> 等 HTML 注入；
+  // 2) 行内代码先占位，链接 URL 排除占位符并严格白名单放行 http:// 与 https://，再将链接整体占位后仅对可见文本跑强调语法，杜绝属性逃逸与 href/target="_blank" 损坏；
+  // 3) 支持标题、嵌套粗斜体、行内代码、代码块、无序/有序列表、支持反引号管道符的表格、引用块。
+  function formatEmphasis(text) {
+    let s = text;
+    s = s.replace(/\\*\\*\\*((?:(?!\\*\\*\\*).)+?)\\*\\*\\*/g, "<strong><em>$1</em></strong>");
+    s = s.replace(/\\*\\*((?:(?!\\*\\*).)+?)\\*\\*/g, "<strong>$1</strong>");
+    s = s.replace(/~~([^~\\n]+?)~~/g, "<del>$1</del>");
+    s = s.replace(/(^|[^*])\\*([^\\s*][^*\\n]*?[^\\s*]|[^\\s*])\\*(?!\\*)/g, "$1<em>$2</em>");
+    s = s.replace(/(^|[^A-Za-z0-9_])_([^\\s_][^_\\n]*?[^\\s_]|[^\\s_])_(?![A-Za-z0-9_])/g, "$1<em>$2</em>");
+    return s;
+  }
+
   function formatInlineMarkdown(escapedText) {
     const codeSlots = [];
     let s = escapedText.replace(/\`([^\`\\n]+)\`/g, (_, code) => {
@@ -1242,28 +1254,44 @@ export function renderDashboardHtml(opts: DashboardRenderOptions = {}): string {
       return "\\u0000CODE" + idx + "\\u0000";
     });
 
-    // 安全链接 [label](url)：仅允许 http:// 与 https://，其余全部降级为无 href 的纯文本
-    s = s.replace(/\\[([^\\]]+)\\]\\(([^)\\s]+)\\)/g, (_, label, rawUrl) => {
+    // 安全链接 [label](url)：排除占位符 \\u0000，仅白名单放行 http:// 与 https://，并将整个标签存入 linkSlots 避免后续强调正则污染 href / target="_blank"
+    const linkSlots = [];
+    s = s.replace(/\\[([^\\]]+)\\]\\(([^)\\s\\u0000]+)\\)/g, (_, label, rawUrl) => {
       const trimmed = rawUrl.trim();
+      const renderedLabel = formatEmphasis(label);
+      const idx = linkSlots.length;
       if (/^https?:\\/\\//i.test(trimmed)) {
-        return '<a href="' + trimmed + '" target="_blank" rel="noopener noreferrer">' + label + "</a>";
+        linkSlots.push('<a href="' + trimmed + '" target="_blank" rel="noopener noreferrer">' + renderedLabel + "</a>");
+      } else {
+        linkSlots.push('<span class="md-blocked-link" title="已拦截非 HTTP(S) 链接">' + renderedLabel + "</span>");
       }
-      return '<span class="md-blocked-link" title="已拦截非 HTTP(S) 链接">' + label + "</span>";
+      return "\\u0000LINK" + idx + "\\u0000";
     });
 
-    // 粗斜体、粗体、删除线、斜体（避免误伤 publish_release_draft 等下划线标识符）
-    s = s.replace(/\\*\\*\\*([^*\\n]+?)\\*\\*\\*/g, "<strong><em>$1</em></strong>");
-    s = s.replace(/\\*\\*([^*\\n]+?)\\*\\*/g, "<strong>$1</strong>");
-    s = s.replace(/~~([^~\\n]+?)~~/g, "<del>$1</del>");
-    s = s.replace(/(^|[^*])\\*([^\\s*][^*\\n]*?[^\\s*]|[^\\s*])\\*(?!\\*)/g, "$1<em>$2</em>");
-    s = s.replace(/(^|[^A-Za-z0-9_])_([^\\s_][^_\\n]*?[^\\s_]|[^\\s_])_(?![A-Za-z0-9_])/g, "$1<em>$2</em>");
-
+    s = formatEmphasis(s);
+    s = s.replace(/\\u0000LINK(\\d+)\\u0000/g, (_, idx) => linkSlots[Number(idx)] || "");
     return s.replace(/\\u0000CODE(\\d+)\\u0000/g, (_, idx) => codeSlots[Number(idx)] || "");
   }
 
   function splitTableCells(line) {
     const trimmed = line.trim().replace(/^\\|/, "").replace(/\\|$/, "");
-    return trimmed.split("|").map((c) => c.trim());
+    const cells = [];
+    let cur = "";
+    let inCode = false;
+    for (let k = 0; k < trimmed.length; k++) {
+      const ch = trimmed[k];
+      if (ch === "\`") {
+        inCode = !inCode;
+        cur += ch;
+      } else if (ch === "|" && !inCode) {
+        cells.push(cur.trim());
+        cur = "";
+      } else {
+        cur += ch;
+      }
+    }
+    cells.push(cur.trim());
+    return cells;
   }
 
   function isTableSeparator(line) {
@@ -1273,7 +1301,7 @@ export function renderDashboardHtml(opts: DashboardRenderOptions = {}): string {
   }
 
   function renderSafeMarkdown(raw) {
-    const normalized = String(raw ?? "").replace(/\\r\\n?/g, "\\n");
+    const normalized = String(raw ?? "").replace(/\\u0000/g, "").replace(/\\r\\n?/g, "\\n");
     if (!normalized.trim()) return "";
 
     // 先全量 HTML 转义，确保任意原始 HTML 标签都无法复活为可执行 DOM
@@ -1396,7 +1424,8 @@ export function renderDashboardHtml(opts: DashboardRenderOptions = {}): string {
     if (!s) return false;
     if (s.status === "running" || s.status === "waiting_hitl") return false;
     if ((s.prefixDriftCount || 0) > 0) return true;
-    if (state.currentPrefixHash && s.prefixHash && s.prefixHash !== state.currentPrefixHash) return true;
+    const sameWorkspace = !s.workspaceRoot || !state.serverWorkspaceRoot || s.workspaceRoot === state.serverWorkspaceRoot;
+    if (sameWorkspace && state.currentPrefixHash && s.prefixHash && s.prefixHash !== state.currentPrefixHash) return true;
     if (!s.workspaceRoot && !String(s.sessionId || "").startsWith("sess_")) return true;
     return false;
   }
@@ -1408,6 +1437,7 @@ export function renderDashboardHtml(opts: DashboardRenderOptions = {}): string {
       renderSafeMarkdown,
       isLegacySession,
       setCurrentPrefixHash: (h) => { state.currentPrefixHash = h; },
+      setServerWorkspaceRoot: (w) => { state.serverWorkspaceRoot = w; },
     };
   }
   if (typeof window !== "undefined" && window.__DASHBOARD_NO_AUTO_INIT__) {
@@ -1707,7 +1737,7 @@ export function renderDashboardHtml(opts: DashboardRenderOptions = {}): string {
     const row = document.createElement("div");
     row.className = "sse-row" + kind;
     row.innerHTML = '<div class="sse-row-top">'
-      + '<span><span class="sse-seq">#' + ev.seq + '</span> <span class="sse-type-badge">' + esc(EVENT_LABELS[ev.type] || ev.type) + "</span></span>"
+      + '<span><span class="sse-seq">#' + esc(Number(ev.seq) || 0) + '</span> <span class="sse-type-badge">' + esc(EVENT_LABELS[ev.type] || ev.type) + "</span></span>"
       + '<span class="sse-time">' + esc(tsShort) + "</span>"
       + "</div>"
       + '<div class="sse-summary" title="' + esc(summary) + '">' + esc(summary) + "</div>";
@@ -1822,9 +1852,14 @@ export function renderDashboardHtml(opts: DashboardRenderOptions = {}): string {
   }
 
   function appendChatItem(ev) {
+    const rendersInChat = ["message", "hitl_required", "hitl_resolved", "compaction", "circuit_breaker", "prefix_drift", "run_error"].includes(ev.type);
+    if (!rendersInChat) return;
+
     const feed = $("chatFeed");
     const welcome = feed.querySelector(".welcome-card");
     if (welcome) welcome.remove();
+    const emptyHint = feed.querySelector(".chat-empty-hint");
+    if (emptyHint) emptyHint.remove();
 
     const tsShort = ev.ts ? ev.ts.slice(11, 19) : "";
     const tsMs = ev.ts ? Date.parse(ev.ts) : NaN;
@@ -1883,18 +1918,18 @@ export function renderDashboardHtml(opts: DashboardRenderOptions = {}): string {
     } else if (ev.type === "compaction") {
       const el = document.createElement("details");
       el.className = "callout-card callout-warn callout-compact";
-      el.innerHTML = "<summary>📦 上下文超过 75% 阈值，已执行整块摘要压缩（折叠 " + ev.droppedCount + " 条历史消息 · 点击展开摘要）</summary>"
+      el.innerHTML = "<summary>📦 上下文超过 75% 阈值，已执行整块摘要压缩（折叠 " + esc(Number(ev.droppedCount) || 0) + " 条历史消息 · 点击展开摘要）</summary>"
         + '<div class="md-body" style="margin-top:8px;">' + renderSafeMarkdown(ev.summary) + "</div>";
       feed.appendChild(el);
     } else if (ev.type === "circuit_breaker") {
       const el = document.createElement("div");
       el.className = "callout-card callout-err";
-      el.innerHTML = '🛑 <strong>3 次同类失败熔断器已触发</strong>：工具 <code class="md-inline-code">' + esc(ev.toolName) + "</code> 连续失败 " + ev.consecutiveFailures + " 次，已中止死循环（" + esc(ev.reason || "") + "）。";
+      el.innerHTML = '🛑 <strong>3 次同类失败熔断器已触发</strong>：工具 <code class="md-inline-code">' + esc(ev.toolName) + "</code> 连续失败 " + esc(Number(ev.consecutiveFailures) || 0) + " 次，已中止死循环（" + esc(ev.reason || "") + "）。";
       feed.appendChild(el);
     } else if (ev.type === "prefix_drift") {
       const el = document.createElement("div");
       el.className = "callout-card callout-warn";
-      el.innerHTML = '⚠️ <strong>检测到静态前缀变化 (Turn ' + ev.turn + ')</strong>：预期 <code class="md-inline-code">' + esc(String(ev.expectedHash || "").slice(0, 12)) + '</code>，实际 <code class="md-inline-code">' + esc(String(ev.actualHash || "").slice(0, 12)) + "</code>（多见于切换配置后的旧基线会话）。";
+      el.innerHTML = '⚠️ <strong>检测到静态前缀变化 (Turn ' + esc(Number(ev.turn) || 0) + ')</strong>：预期 <code class="md-inline-code">' + esc(String(ev.expectedHash || "").slice(0, 12)) + '</code>，实际 <code class="md-inline-code">' + esc(String(ev.actualHash || "").slice(0, 12)) + "</code>（多见于切换配置后的旧基线会话）。";
       feed.appendChild(el);
     } else if (ev.type === "run_error") {
       const el = document.createElement("div");
@@ -2010,6 +2045,9 @@ export function renderDashboardHtml(opts: DashboardRenderOptions = {}): string {
       if (health && typeof health.currentPrefixHash === "string") {
         state.currentPrefixHash = health.currentPrefixHash;
       }
+      if (health && typeof health.workspaceRoot === "string") {
+        state.serverWorkspaceRoot = health.workspaceRoot;
+      }
     } catch {}
   }
 
@@ -2021,12 +2059,13 @@ export function renderDashboardHtml(opts: DashboardRenderOptions = {}): string {
     } catch {}
   }
 
-  async function refreshActiveDetail() {
+  async function refreshActiveDetail(expectedToken) {
     const targetId = state.activeId;
+    const token = expectedToken !== undefined ? expectedToken : state.selectToken;
     if (!targetId) return;
     try {
       const detail = await api("/api/sessions/" + encodeURIComponent(targetId));
-      if (state.activeId !== targetId) return;
+      if (state.activeId !== targetId || state.selectToken !== token) return;
       state.activeDetail = detail;
       state.pendingHitl = detail.pendingHitl || [];
       renderMetrics(detail);
@@ -2035,6 +2074,7 @@ export function renderDashboardHtml(opts: DashboardRenderOptions = {}): string {
   }
 
   function showWelcome() {
+    state.selectToken++;
     closeSse();
     if (state.refreshTimer) {
       clearTimeout(state.refreshTimer);
@@ -2059,6 +2099,7 @@ export function renderDashboardHtml(opts: DashboardRenderOptions = {}): string {
   }
 
   async function selectSession(sessionId) {
+    const token = ++state.selectToken;
     closeSse();
     if (state.refreshTimer) {
       clearTimeout(state.refreshTimer);
@@ -2076,10 +2117,10 @@ export function renderDashboardHtml(opts: DashboardRenderOptions = {}): string {
     $("sseLastId").textContent = "Last-Event-ID: #0";
     renderHitlBanner();
     renderSessions();
-    await refreshActiveDetail();
-    if (state.activeId !== sessionId) return;
-    if (state.activeDetail && state.activeDetail.lastSeq === 0) {
-      $("chatFeed").innerHTML = '<div style="margin:auto;text-align:center;color:var(--text-muted);max-width:420px;">新会话已就绪。<br>在下方输入指令，或直接点击 <strong>一键演示</strong> 按钮体验发版审批、PR 评审或运行中插话。</div>';
+    await refreshActiveDetail(token);
+    if (state.activeId !== sessionId || state.selectToken !== token) return;
+    if (!(state.activeDetail && state.activeDetail.messages && state.activeDetail.messages.length)) {
+      $("chatFeed").innerHTML = '<div class="chat-empty-hint" style="margin:auto;text-align:center;color:var(--text-muted);max-width:420px;">新会话已就绪。<br>在下方输入指令，或直接点击 <strong>一键演示</strong> 按钮体验发版审批、PR 评审或运行中插话。</div>';
     } else {
       $("chatFeed").innerHTML = "";
     }
@@ -2118,11 +2159,11 @@ export function renderDashboardHtml(opts: DashboardRenderOptions = {}): string {
     const content = $("composerInput").value.trim();
     if (!content) return;
     const currentSummary = state.sessions.find((s) => s.sessionId === state.activeId);
-    if (!state.activeId || (currentSummary && isLegacySession(currentSummary))) {
-      await createSession(content.slice(0, 28));
-    }
-    $("composerInput").value = "";
     try {
+      if (!state.activeId || (currentSummary && isLegacySession(currentSummary))) {
+        await createSession(content.slice(0, 28));
+      }
+      $("composerInput").value = "";
       await postMessageToActive(content);
     } catch (err) {
       $("composerHint").textContent = "发送失败：" + err.message;
