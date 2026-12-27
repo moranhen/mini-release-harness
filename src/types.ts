@@ -61,11 +61,13 @@ export interface PhaseRoute {
 // 审计与回放并重的事件模型：message/compaction 负责状态重放，usage/prefix_drift/tool_intercepted/circuit_breaker/hitl_*/turn_metrics/run_* 负责可观测、SSE 流式回放与安全审计
 export type SessionStatus = "idle" | "running" | "waiting_hitl" | "error";
 
+export type CompactionMode = "preemptive_swap" | "sync_fallback" | "sync_blocking";
+
 export type SessionEventPayload =
   | { type: "session_meta"; title?: string; workspaceRoot?: string; mode?: string }
   | { type: "message"; message: AgentMessage }
   | { type: "usage"; turn: number; usage: UsageStats; prefixHash: string }
-  | { type: "compaction"; droppedCount: number; estimatedTokensBefore: number; summary: string; messages: AgentMessage[]; mode?: "preemptive-swap" | "standard"; waitMs?: number }
+  | { type: "compaction"; droppedCount: number; estimatedTokensBefore: number; summary: string; messages: AgentMessage[]; mode?: "preemptive-swap" | "standard"; compactionMode?: CompactionMode; waitMs?: number; compactionStallMs?: number; prewarmTriggered?: boolean }
   | PhaseRoute
   | { type: "prefix_drift"; turn: number; expectedHash: string; actualHash: string }
   | { type: "tool_intercepted"; toolCallId: string; toolName: string; reason: string }

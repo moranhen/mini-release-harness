@@ -8,7 +8,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import type { AgentMessage, LLMProvider, PreemptiveCompactionConfig, ToolDef, WireToolDef } from "./types.js";
+import type { AgentMessage, CompactionMode, LLMProvider, PreemptiveCompactionConfig, ToolDef, WireToolDef } from "./types.js";
 
 // 前缀漂移显式异常：一旦第 2 轮起前缀 sha256 变化即快速暴露，避免线上静默丢失 70%+ 的 KV-Cache 命中率
 export class PrefixDriftError extends Error {
@@ -137,6 +137,11 @@ export interface TransformContextResult {
   droppedCount: number;
   estimatedTokensBefore: number;
   summary: string;
+  mode?: "preemptive-swap" | "standard";
+  compactionMode?: CompactionMode;
+  waitMs?: number;
+  compactionStallMs?: number;
+  prewarmTriggered?: boolean;
 }
 
 // 默认零成本结构化摘要（保留同步 transformContext 原有格式，确保 v1 单测与默认行为 100% 兼容）
@@ -469,17 +474,42 @@ export function transformContext(messages: AgentMessage[], opts: TransformContex
 export async function transformContextAsync(messages: AgentMessage[], opts: TransformContextAsyncOptions = {}): Promise<TransformContextResult> {
   const { estimatedTokensBefore, split } = findCompactionSplit(messages, opts);
   if (split === 0) return { messages, compacted: false, droppedCount: 0, estimatedTokensBefore, summary: "" };
+  const started = performance.now();
   const dropped = messages.slice(0, split);
   const tail = messages.slice(split);
 
   if (!opts.compactor) {
     const summary = summarizeBlock(dropped);
-    return { messages: mergeCompactedTail(summary, tail), compacted: true, droppedCount: split, estimatedTokensBefore, summary };
+    const compactionStallMs = Math.max(0, Number((performance.now() - started).toFixed(2)));
+    return {
+      messages: mergeCompactedTail(summary, tail),
+      compacted: true,
+      droppedCount: split,
+      estimatedTokensBefore,
+      summary,
+      mode: "standard",
+      compactionMode: "sync_blocking",
+      waitMs: Math.round(compactionStallMs),
+      compactionStallMs,
+      prewarmTriggered: false,
+    };
   }
 
   const summary = await summarizePrefix(dropped, opts.compactor, opts.signal);
   if (!summary) return { messages, compacted: false, droppedCount: 0, estimatedTokensBefore, summary: "" };
-  return { messages: mergeCompactedTail(summary, tail), compacted: true, droppedCount: split, estimatedTokensBefore, summary };
+  const compactionStallMs = Math.max(0, Number((performance.now() - started).toFixed(2)));
+  return {
+    messages: mergeCompactedTail(summary, tail),
+    compacted: true,
+    droppedCount: split,
+    estimatedTokensBefore,
+    summary,
+    mode: "standard",
+    compactionMode: "sync_blocking",
+    waitMs: Math.round(compactionStallMs),
+    compactionStallMs,
+    prewarmTriggered: false,
+  };
 }
 
 async function summarizePrefix(dropped: AgentMessage[], compactor: CompactionSummarizer, signal?: AbortSignal, guard = false) {
@@ -576,6 +606,7 @@ export class PreemptiveCompaction {
     if (ratio < this.prewarmRatio) return unchanged;
 
     const prewarmed = !!this.draft;
+    const started = performance.now();
     if (!this.draft) {
       const split = safeSplit(messages, opts.keepRecentMessages);
       if (!split) return unchanged;
@@ -584,9 +615,7 @@ export class PreemptiveCompaction {
     if (ratio < this.compactRatio) return unchanged;
 
     const draft = this.draft;
-    const started = performance.now();
     let summary = await draft.summary;
-    const waitMs = Math.round(performance.now() - started);
     this.dispose();
     if (opts.signal?.aborted) return unchanged;
     let split = draft.splitIndex;
@@ -602,9 +631,12 @@ export class PreemptiveCompaction {
       if (!summary || opts.signal?.aborted) return unchanged;
       candidate = installSummary(summary, messages.slice(split));
     }
+    const compactionStallMs = Math.max(0, Number((performance.now() - started).toFixed(2)));
+    const waitMs = Math.round(compactionStallMs);
+    const compactionMode: CompactionMode = mode === "preemptive-swap" ? "preemptive_swap" : "sync_fallback";
     return {
       messages: candidate, compacted: true,
-      droppedCount: split, estimatedTokensBefore, summary, mode, waitMs,
+      droppedCount: split, estimatedTokensBefore, summary, mode, compactionMode, waitMs, compactionStallMs, prewarmTriggered: prewarmed,
     };
   }
 }

@@ -10,7 +10,8 @@
     "dev": "NODE_USE_ENV_PROXY=1 tsx src/cli.ts",
     "serve": "NODE_USE_ENV_PROXY=1 tsx src/cli.ts serve",
     "dream": "NODE_USE_ENV_PROXY=1 tsx src/dream.ts",
-    "eval": "NODE_USE_ENV_PROXY=1 tsx evals/run-eval.ts"
+    "eval": "NODE_USE_ENV_PROXY=1 tsx evals/run-eval.ts",
+    "bench:compaction": "NODE_USE_ENV_PROXY=1 tsx evals/bench-compaction.ts"
   },
   "engines": {
     "node": ">=20.0.0"

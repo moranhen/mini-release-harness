@@ -15,6 +15,13 @@ The legacy transform functions and unconfigured loop SHALL retain their strict g
 - **THEN** the scheduler SHALL discard the candidate and deterministically summarize at the current safe whole-block split without another network request
 - **AND** SHALL preserve atomic tool results, including skipped siblings and subsequent steering, even when the protected tail itself exceeds the budget.
 
+### Requirement: Critical-Path Compaction Stall Telemetry
+`transformContextAsync` and `PreemptiveCompaction.beforeCall` SHALL record exact critical-path turn-boundary stall telemetry (`compactionStallMs`, `waitMs`, `compactionMode`, `prewarmTriggered`) on compacted results and persisted `compaction` `SessionEvent` records while keeping legacy `mode` (`"preemptive-swap" | "standard"`) backwards-compatible.
+
+#### Scenario: Distinguishing preemptive swap, sync fallback, and sync blocking stalls
+- **WHEN** compaction completes at the 75% turn boundary
+- **THEN** the compacted result and `SessionStore` `compaction` event SHALL record `compactionStallMs`, `waitMs`, `prewarmTriggered`, and `compactionMode` (`"preemptive_swap"` | `"sync_fallback"` | `"sync_blocking"`).
+
 ## MODIFIED Requirements
 
 ### Requirement: Backward-Compatible High-Threshold Whole-Block Compaction

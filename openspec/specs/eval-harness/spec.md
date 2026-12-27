@@ -71,3 +71,14 @@ The runner SHALL accept `--dual-brain` and optional `--arbiter-model`, support `
 - **WHEN** the Arbiter is enabled
 - **THEN** the summary SHALL report Probe KV-cache hit rate as total cached Probe tokens divided by total Probe prompt tokens, and separate Probe and Arbiter token totals
 - **AND** the overall cache rate SHALL include both phases and exclude Judge usage.
+
+---
+
+### Requirement: Controlled-Variable Pre-emptive Compaction Benchmark
+`evals/bench-compaction.ts` (invoked via `npm run bench:compaction`) SHALL run a controlled-variable comparison between Sync 75% Blocking Compaction (Group S) and 60%/75% Pre-emptive Background Compaction (Group P) on an isolated multi-file Git fixture across `k` trials in both `--mock` and `--live` modes.
+
+#### Scenario: Comparing turn-boundary stall latency, prefix invariance, and post-compaction recall
+- **WHEN** `npm run bench:compaction -- [--mock|--live] [--k N]` runs
+- **THEN** both Group S and Group P SHALL execute the identical 3-stage multi-turn session with identical `contextWindowTokens`, `keepRecentMessages`, `0.75` compact threshold, and `createLlmIterativeCompactor` on isolated temporary Git workspaces cleaned up in `finally`
+- **AND** the runner SHALL grade every trial with deterministic fact-retention checks (`REL-501`, `src/payment.ts:42`, offloaded `.tmp/` log pointer or staging failure symptom, `NO-GO`, `compacted === true`, `prefixDriftCount === 0`) plus a binary `recall` & `grounding` LLM Judge (mock in `--mock`, independent `JUDGE_*` in `--live`)
+- **AND** SHALL write git-ignored artifacts to `evals/reports/<timestamp>-compaction-<mode>/{summary.md,results.jsonl}` and print a comparison table covering compaction/prewarm hit counts, mean & max/P95 turn-boundary stall latency (`compactionStallMs`), end-to-end duration, prefix drift, recall/grounding pass rates, and mean total tokens (including compactor tokens).

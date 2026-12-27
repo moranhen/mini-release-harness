@@ -20,3 +20,10 @@ The runner SHALL accept `--dual-brain` and optional `--arbiter-model`, support `
 - **WHEN** the Arbiter is enabled
 - **THEN** the summary SHALL report Probe KV-cache hit rate as total cached Probe tokens divided by total Probe prompt tokens, and separate Probe and Arbiter token totals
 - **AND** the overall cache rate SHALL include both phases and exclude Judge usage.
+
+### Requirement: Controlled-Variable Pre-emptive Compaction Benchmark
+`evals/bench-compaction.ts` (`npm run bench:compaction`) SHALL benchmark Sync 75% Blocking Compaction vs. 60%/75% Pre-emptive Background Compaction on an isolated multi-file Git fixture across `k` trials in both `--mock` and `--live` modes, reporting turn-boundary stall latency (`compactionStallMs`), end-to-end duration, prefix drift, deterministic & Judge fact-retention scores, and agent + compactor token totals.
+
+#### Scenario: Reproducible offline and live compaction comparison
+- **WHEN** `npm run bench:compaction -- [--mock|--live] [--k N]` completes
+- **THEN** it SHALL persist `summary.md` and `results.jsonl` under git-ignored `evals/reports/<timestamp>-compaction-<mode>/` and clean up all temporary Git workspaces in `finally`.

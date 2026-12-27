@@ -68,3 +68,12 @@ The legacy transform functions and unconfigured loop SHALL retain their strict g
 - **WHEN** the merged candidate still meets or exceeds the configured compact ratio, or the draft body is empty
 - **THEN** the scheduler SHALL discard the candidate and deterministically summarize at the current safe whole-block split without another network request
 - **AND** SHALL preserve atomic tool results, including skipped siblings and subsequent steering, even when the protected tail itself exceeds the budget.
+
+---
+
+### Requirement: Critical-Path Compaction Stall Telemetry
+`transformContextAsync` and `PreemptiveCompaction.beforeCall` SHALL record exact critical-path turn-boundary stall telemetry on compacted results and persisted `compaction` `SessionEvent` records while keeping legacy `mode` (`"preemptive-swap" | "standard"`) and `waitMs` fields backwards-compatible.
+
+#### Scenario: Distinguishing preemptive swap, sync fallback, and sync blocking stalls
+- **WHEN** compaction completes at the 75% turn boundary
+- **THEN** the compacted result and `SessionStore` `compaction` event SHALL include `compactionStallMs` (exact non-negative wall-clock ms spent blocking on the turn boundary before calling the LLM), `waitMs` (rounded integer ms), `prewarmTriggered` (`boolean`), and `compactionMode` (`"preemptive_swap"` when a prewarmed draft is atomically swapped, `"sync_fallback"` when the preemptive scheduler falls back to synchronous compaction or jumps over the prewarm band, or `"sync_blocking"` when running legacy `transformContextAsync`).

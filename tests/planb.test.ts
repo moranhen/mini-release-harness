@@ -8,7 +8,7 @@ import { after, describe, it } from "node:test";
 import { setImmediate as nextTick } from "node:timers/promises";
 import { z } from "zod";
 import { createArbiter, GroundingEvidence } from "../src/arbiter.js";
-import { createLlmIterativeCompactor, estimateTokens, PreemptiveCompaction } from "../src/context.js";
+import { createLlmIterativeCompactor, estimateTokens, PreemptiveCompaction, transformContextAsync } from "../src/context.js";
 import { agentLoop } from "../src/loop.js";
 import { makeUsage, MockReplayProvider, OpenAICompatibleProvider, OpenAIResponsesProvider } from "../src/provider.js";
 import { estimateSessionCostUsd, SessionStore } from "../src/session.js";
@@ -202,6 +202,97 @@ describe("Pre-emptive compaction", () => {
     await agentLoop({ ...common, ...options, messages, provider: new MockReplayProvider([answer("done")]),
       preemptiveCompaction: { enabled: false }, compactor });
     assert.equal(count, 1);
+  });
+
+  it("records accurate compactionStallMs and compactionMode across sync blocking, preemptive swap, and sync fallback", async () => {
+    const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+    const slowCompactor = async () => { await delay(65); return "compacted-summary"; };
+
+    // 1. Sync blocking path records full compactor wait
+    const syncMessages = [...history(), { role: "assistant" as const, content: "y".repeat(600) }];
+    const syncSession = new SessionStore("stall-sync", root);
+    for (const m of syncMessages) syncSession.append({ type: "message", message: m });
+    await agentLoop({
+      ...common, ...options, session: syncSession, provider: new MockReplayProvider([answer("done")]),
+      preemptiveCompaction: { enabled: false }, compactor: slowCompactor,
+    });
+    const syncEv = syncSession.getEvents().find((e) => e.type === "compaction");
+    assert.ok(syncEv && syncEv.type === "compaction");
+    assert.equal(syncEv.compactionMode, "sync_blocking");
+    assert.equal(syncEv.mode, "standard");
+    assert.equal(syncEv.prewarmTriggered, false);
+    assert.ok((syncEv.compactionStallMs ?? 0) >= 50, `Expected sync stall >= 50ms, got ${syncEv.compactionStallMs}`);
+    assert.equal(syncEv.waitMs, Math.round(syncEv.compactionStallMs!));
+
+    // Direct transformContextAsync also reports sync_blocking telemetry
+    const directSync = await transformContextAsync(syncMessages, { ...options, compactor: slowCompactor });
+    assert.equal(directSync.compactionMode, "sync_blocking");
+    assert.equal(directSync.prewarmTriggered, false);
+    assert.ok((directSync.compactionStallMs ?? 0) >= 50);
+
+    // 2. Pre-emptive ready draft records near-0ms critical-path stall at 75%
+    const preSession = new SessionStore("stall-preemptive", root);
+    for (const m of history()) preSession.append({ type: "message", message: m });
+    const preProvider = new MockReplayProvider([
+      async () => { await delay(95); return call(); },
+      answer("done"),
+    ]);
+    await agentLoop({
+      ...common, ...options, session: preSession, provider: preProvider,
+      tools: [{ ...read, execute: () => "z".repeat(800) }],
+      preemptiveCompaction: { enabled: true }, compactor: slowCompactor,
+    });
+    const preEv = preSession.getEvents().find((e) => e.type === "compaction");
+    assert.ok(preEv && preEv.type === "compaction");
+    assert.equal(preEv.compactionMode, "preemptive_swap");
+    assert.equal(preEv.mode, "preemptive-swap");
+    assert.equal(preEv.prewarmTriggered, true);
+    assert.ok((preEv.compactionStallMs ?? 999) < 25, `Expected preemptive ready swap stall < 25ms, got ${preEv.compactionStallMs}`);
+    assert.ok(preEv.compactionStallMs! < syncEv.compactionStallMs! / 2);
+
+    // 3. Jump straight over 60% -> >=75% records sync_fallback with prewarmTriggered=false
+    const jumpScheduler = new PreemptiveCompaction({});
+    const jumpRes = await jumpScheduler.beforeCall(syncMessages, { ...options, compactor: slowCompactor });
+    assert.equal(jumpRes.compactionMode, "sync_fallback");
+    assert.equal(jumpRes.mode, "standard");
+    assert.equal(jumpRes.prewarmTriggered, false);
+    assert.ok((jumpRes.compactionStallMs ?? 0) >= 50);
+  });
+
+  it("runs offline bench:compaction --mock --k 2 cleanly with P stall << S stall, zero drift, and 100% fact retention", () => {
+    const cwd = mkdtempSync(path.join(root, "bench-cli-"));
+    cpSync("skills", path.join(cwd, "skills"), { recursive: true });
+    const output = execFileSync(
+      process.execPath,
+      ["--import", import.meta.resolve("tsx"), path.resolve("evals/bench-compaction.ts"), "--mock", "--k", "2"],
+      { cwd, encoding: "utf8" },
+    );
+    const reportRel = output.match(/Report written to (.*summary\.md)/)?.[1];
+    assert.ok(reportRel, `Expected report path in output:\n${output}`);
+    const reportDir = path.dirname(path.join(cwd, reportRel));
+    const records = readFileSync(path.join(reportDir, "results.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    assert.equal(records.length, 4);
+    const syncRecs = records.filter((r) => r.group === "sync");
+    const preRecs = records.filter((r) => r.group === "preemptive");
+    assert.equal(syncRecs.length, 2);
+    assert.equal(preRecs.length, 2);
+    for (const r of records) {
+      assert.equal(r.compacted, true);
+      assert.equal(r.llmIterativeCompactionHit, true);
+      assert.equal(r.prefixDriftCount, 0);
+      assert.equal(r.codeGrade.passed, true);
+      assert.equal(r.judgeGrade.passed, true);
+    }
+    assert.ok(preRecs.every((r) => r.prewarmSwapHit));
+    assert.ok(syncRecs.every((r) => !r.prewarmSwapHit));
+    const syncMeanStall = syncRecs.reduce((s, r) => s + r.primaryStallMs, 0) / syncRecs.length;
+    const preMeanStall = preRecs.reduce((s, r) => s + r.primaryStallMs, 0) / preRecs.length;
+    assert.ok(syncMeanStall >= 120, `Expected sync mean stall >= 120ms, got ${syncMeanStall}`);
+    assert.ok(preMeanStall < 25, `Expected preemptive mean stall < 25ms, got ${preMeanStall}`);
+    assert.ok(preMeanStall * 5 < syncMeanStall, `Expected preemptive stall << sync stall (${preMeanStall} vs ${syncMeanStall})`);
   });
 });
 
