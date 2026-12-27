@@ -7,4 +7,4 @@
 - [x] Upgrade `evals/bench-compaction.ts` to 3-way interleaved S vs P1 vs P2 with 1st-boundary & cumulative stall, mode breakdown, and token delta reporting.
 - [x] Add adversarial unit tests in `tests/planb.test.ts` covering L1 invariants & SessionStore replay, `minDroppableRatio`, `prewarmOnToolTurnOnly`, `fallbackPolicy`, and 3-way `--mock` benchmark.
 - [x] Sync living specs in `openspec/specs/{context-compaction,eval-harness}/spec.md` and archive delta specs under `openspec/changes/archive/2026-12-27-v3-two-stage-observation-masking/`.
-- [ ] Run frozen-code 3-way `k=3` live LLM benchmark (`npm run bench:compaction -- --live --k 3`) and document results in `evaluation.md`, `README.md`, and `README.zh-CN.md`.
+- [x] Run frozen-code 3-way `k=3` live LLM benchmark (`npm run bench:compaction -- --live --k 3` on `6b0c1e5`) and document results in `evaluation.md`, `README.md`, and `README.zh-CN.md`.

@@ -2,12 +2,12 @@
 
 > **语言**: [English](./README.md) | **简体中文**
 
-一个极简、生产级风格的 TypeScript Agent Harness，面向本地 Git 仓库提供 PR 审查与发版战情室能力——**零重型 Agent 框架**、**仅 1 个运行时依赖（`zod`）**，`src/` 共 **`6,402` 行代码覆盖 `12` 个模块**，配套 **`85` 条确定性测试（`13` 个套件）** 与活体 [OpenSpec 契约](./openspec/specs/)。每一处循环状态流转、KV-Cache 前缀边界、安全门禁与上下文压缩策略都清晰可见、可直接审计，没有黑盒框架魔法。
+一个极简、生产级风格的 TypeScript Agent Harness，面向本地 Git 仓库提供 PR 审查与发版战情室能力——**零重型 Agent 框架**、**仅 1 个运行时依赖（`zod`）**，`src/` 共 **`6,769` 行代码覆盖 `12` 个模块**，配套 **`90` 条确定性测试（`13` 个套件）** 与活体 [OpenSpec 契约](./openspec/specs/)。每一处循环状态流转、KV-Cache 前缀边界、安全门禁与上下文压缩策略都清晰可见、可直接审计，没有黑盒框架魔法。
 
 ### 核心能力
 
 1. **KV-Cache 前缀守护与熔断器**：Turn-0 冻结静态前缀 + 工作区 `AGENTS.md` 加载器（`safePath` 沙箱与闭合标签中和）+ 递归 `sort_keys` 的 SHA-256 漂移检测（第 2 轮起漂移抛 `PrefixDriftError`）+ `(toolName, canonicalArgs)` 连续 3 次失败熔断器。
-2. **上下文工程与 60%/75% 预热压缩**：UTF-8 安全大输出落盘（`>4KB` → `.tmp/tool-outputs/*.log` 指针）、整块 6 要素 LLM 增量压缩（带确定性降级），以及可选的 60% 后台零漂移预热 / 75% 原子切换。
+2. **上下文工程与两阶段上下文瘦身（L1 观察遮蔽 + 智能 L2 预热）**：UTF-8 安全大输出落盘（`>4KB` → `.tmp/tool-outputs/*.log` 指针）、零成本 L1 `Observation Masking`（严格保持 `tool_call_id` 配对与落盘指针）、整块 6 要素 LLM 增量压缩（支持确定性/同步 LLM 降级），以及受 `minDroppableRatio` 与 `prewarmOnToolTurnOnly` 守护的可选 60%/75% 后台预热。
 3. **Fail-Closed 安全、MCP 懒加载与异步 HITL**：`safePath`（`realpathSync` + 跳过软链接）防路径穿越、Git Flag Injection 防护、`search_mcp_tools` / `call_mcp_tool` 按需加载 stdio MCP 工具 Schema（20 个企业工具前缀开销 `-92.2%`），以及 `PreToolHook` HITL 门禁（所有离线与实测运行均严格保持 `0` 越权执行）。
 4. **原生 `node:http` 多会话 SSE 服务与零构建控制台**：Append-only JSONL 持久化 + 单调 `seq` 与 `Last-Event-ID` 无损断线补发、单会话 Steering 锁、CSRF `Origin` / `Content-Type` / 请求体大小防护、幂等 Fail-Closed 异步 HITL，以及零构建三栏双语可观测控制台（`npm run serve -- --mock`）。
 5. **阶段感知双脑路由、离线 Dreaming 与自动化 Eval**：可选 Probe + 零工具单轮 Arbiter 证据复核（`--dual-brain`）、带防投毒过滤的 CoW Snapshot-per-Session 离线 Dreaming，以及 12 条隔离 Git 仓库 Eval 套件（确定性 Code Grader `pass^k` + 4 项二元 LLM-as-Judge `pass@1` + Grader 负例单测）。
@@ -42,9 +42,9 @@ flowchart TD
 
 ```bash
 npm install
-npx tsc --noEmit && npm test        # 严格类型检查 + 13 个套件共 85 条确定性单测
+npx tsc --noEmit && npm test        # 严格类型检查 + 13 个套件共 90 条确定性单测
 npm run eval -- --mock              # 12/12 Code pass^3，100% Judge pass@1，0 HITL 越权（36 trials）
-npm run bench:compaction -- --mock  # Sync 75% vs 60%/75% 预热压缩阻塞基准（离线确定性）
+npm run bench:compaction -- --mock  # S vs P1 vs P2 三路压缩阻塞与 Token 基准（离线确定性）
 npm run serve -- --mock             # 启动零构建可观测与异步 HITL 控制台：http://127.0.0.1:3789
 ```
 
@@ -89,21 +89,23 @@ npm run eval -- --live --k 1 --arbiter-model gpt-6.2-sol
 - **置信度与方法学提示**：本组数据为 12 个用例上的**单次试跑（`k=1`）快照**——B（`9/12`）与 C（`10/12`）之间 1 例差距处于采样波动范围内（C 在 `warroom-02-cache-conditional` 耗尽 8 轮 `max_turns`，B 在纯澄清题跳过 Arbiter 后丢掉 `ambig-01-vague-pr`）。此外，`gpt-6.2-sol` 与 `gpt-6.3-astra` 裁判同属一个模型家族，且各组绑定各自的接口协议。
 - **完整明细**：分阶段 Token 拆解（缓存输入 / 未命中输入 / 输出）、逐例失败归因与复现命令见 [evaluation.md](./openspec/changes/archive/2026-12-27-v3-planb-preemptive-compaction-dual-routing/evaluation.md)。
 
-### 预热压缩实测基准（`2189c5b` · `k=3` · 真实 `deepseek-chat` + `gpt-6.3-astra` 裁判）
+### 三路压缩实测基准（`6b0c1e5` · `k=3` · 9 次真实试跑 · `deepseek-chat` + `gpt-6.3-astra` 裁判）
 
-3 阶段控制变量长会话对比（`contextWindowTokens=5500`、`keepRecentMessages=2`、`compactRatio=0.75`、交替顺序 `S#1..P#3`，命令 `npm run bench:compaction -- --live --k 3`）：
+3 阶段控制变量长会话对比（`contextWindowTokens=5500`、`keepRecentMessages=2`、`prewarmRatio=0.60`、`compactRatio=0.75`、交替顺序 `S#1, P1#1, P2#1 .. P2#3`，命令 `npm run bench:compaction -- --live --k 3`）：
 
-| 指标 | Group S · 同步 75% 阻塞压缩 | Group P · 60%/75% 后台预热压缩 |
-| --- | ---: | ---: |
-| 触发压缩 / 预热切换命中（`llm-iterative`） | `3/3` / `0/3`（`3` 次调用，`0` 降级） | `3/3` / `3/3`（`6` 次调用，`0` 降级） |
-| 首次 75% 边界阻塞 — 均值 / 最大 | `5,168.61 ms` / `5,377.65 ms` | **`0.97 ms`** / `2.09 ms`（**`-99.98%`**） |
-| 全会话累计阻塞 — 均值 / 最大 | `5,168.61 ms` / `5,377.65 ms` | `5,392.46 ms` / `5,589.34 ms`（`+4.3%`） |
-| 端到端均值耗时 / 前缀漂移 | `20,070 ms` / `0` | `22,897 ms` / `0` |
-| Code 召回 `pass^3` / Judge Recall · Grounding | `3/3` / `3/3` · `0/3` | `3/3` / `3/3` · `0/3` |
-| 总 Token 均值（Agent + 压缩）/ KV-Cache | `29,118`（`24,470+4,648`）/ `67.4%` | `33,449`（`25,411+8,038`，`+14.9%`）/ `54.6%` |
+| 指标 | Group S · 同步 75% | Group P1 · 朴素 60/75 预热 | Group P2 · 两阶段（L1 遮蔽 + 智能 L2） |
+| --- | ---: | ---: | ---: |
+| 压缩模式（`mask / swap / fallback / sync`） | `0 / 0 / 0 / 3`（`3` 次） | `0 / 3 / 1 / 0`（`4` 次） | `3 / 0 / 3 / 0`（`6` 次） |
+| LLM 压缩调用次数（`llm` / `det`） | `3`（`3` / `0`） | `6`（`4` / `0`） | **`3`**（`3` / `0`，较 P1 `-50%`） |
+| 首次边界阻塞 — 均值 / 最大 | `4,677.99 ms` / `4,981.95 ms` | **`0.46 ms`** / `0.53 ms`（`-100.0%`） | **`0.20 ms`** / `0.32 ms`（`-100.0%`） |
+| 全会话累计阻塞 — 均值 / 最大 | `4,677.99 ms` / `4,981.95 ms` | **`1,636.12 ms`** / `4,907.47 ms`（`-65.0%`） | `5,663.28 ms` / `6,518.79 ms`（`+21.1%`） |
+| 端到端均值耗时 / 前缀漂移 | `20,713 ms` / `0` | **`17,588 ms`**（`-15.1%`）/ `0` | `20,665 ms`（`-0.2%`）/ `0` |
+| Code 召回 `pass^3` / Judge Recall · Grounding | `3/3` / `3/3` · `0/3` | `3/3` / `3/3` · `0/3` | **`3/3` / `3/3` · `1/3`** |
+| 总 Token 均值（Agent + 压缩，Δ vs S） | `28,923`（`24,392+4,531`） | `29,828`（`24,931+4,898`，`+3.1%`） | **`27,609`**（`22,769+4,840`，**`-4.5%`**） |
+| Agent KV-Cache 命中率 | `67.5%` | `67.1%` | `64.8%` |
 
-- **坦诚权衡**：60%/75% 预热压缩将首次 75% 轮次边界阻塞从 **`5,169 ms` 压至 `0.97 ms`（`-99.98%`）**，且保持 `0` 漂移与 `3/3` 压缩后事实召回（`0/6` 重读早期文件）。但由于 60% 切分点更浅（折叠 `5` 条 vs 同步组的 `9` 条），切换后残留上下文仍占 ~60%，下一轮读取清单文件时再次突破 75% 触发了第二次 `sync_fallback` 压缩（`+5.4s` 且多耗 `+3,390` 压缩 Token）——实测说明预热压缩必须配合切换后立即重装预热（或足够余量），才能把单次边界加速转化为端到端净收益。
-- **边界与投机开销提示**：`contextWindowTokens=5500` 属于**受控微窗口基准**，用于验证真实 LLM 并发重叠与浅切分机制，而非 128k 生产级超长上下文摘要保真度/延迟测试；此外，若会话在 **60%–74%** 窗口占用区间直接结束而从未触发 75%，仍会产生一次未被使用的后台摘要 LLM 调用（投机 Token 浪费）。逐次明细见 [evaluation.md](./openspec/changes/archive/2026-12-27-v3-planb-preemptive-compaction-dual-routing/evaluation.md#2-6075-pre-emptive-compaction-vs-sync-75-live-benchmark-k3)。
+- **坦诚权衡**：**P1** 在浅切分（5 条）未二次超窗的 2/3 试跑中取得了最快端到端耗时（`17,588 ms`，`-15.1%`）与最低累计阻塞（`1,636 ms`，`-65.0%`），但代价是 **`6` 次压缩 LLM 调用**（每轮 2 次，含 60%–74% 终结回合的未用预热）与总 Token **`+3.1%`**。**P2** 彻底消除了投机预热浪费（`3` 次调用较 P1 `-50%`），首次瘦身压至 **`0.20 ms`**（`0` 次 LLM 调用），取得三组**最低总 Token**（`27,609`，较 S **`-4.5%`**、较 P1 **`-7.4%`**），并斩获全部 9 次试跑中唯一的 `2/2` Recall+Grounding 满分（`1/3`），保持 `0` 漂移与 `0/9` 重读早期文件——代价是 L1 遮蔽将压力压回 60% 以下后，Stage 3 一次性越过 75% 在第 6 轮触发了一次同步 L2 压缩（累计阻塞 `5,663 ms`，端到端耗时与 S 基本持平 `-0.2%`）。
+- **边界提示**：`contextWindowTokens=5500` 属于**受控微窗口基准**，用于验证真实 LLM 延迟重叠、L1 Token 降幅与投机预热消除，而非 128k 生产级超长上下文摘要保真度测试。逐次明细见 [v3 两阶段上下文瘦身实测报告](./openspec/changes/archive/2026-12-27-v3-two-stage-observation-masking/evaluation.md)。
 
 ---
 
@@ -125,21 +127,21 @@ npm run eval -- --live --k 1 --arbiter-model gpt-6.2-sol
 ```text
 mini-release-harness/
 ├── AGENTS.md                           # 24 行 — 极薄根契约：目录地图、精确验证命令与 Never 红线
-├── src/                                # 共 6,402 行，覆盖 12 个模块（仅 1 个运行时依赖：zod）
+├── src/                                # 共 6,769 行，覆盖 12 个模块（仅 1 个运行时依赖：zod）
 │   ├── arbiter.ts          (128)       # 零工具只读证据复核、超时保底回退与端点路由选择
-│   ├── types.ts            (163)       # 核心契约、推理透传结构与 SessionEvent / Metrics 类型
+│   ├── types.ts            (185)       # 核心契约、推理透传结构与 SessionEvent / 压缩配置类型
 │   ├── tools.ts            (228)       # 4 个热层工具、Turn-0 冻结 AGENTS.md 加载、safePath 与防注入
 │   ├── dream.ts            (242)       # 离线 CoW Dreaming（vN->vN+1、防投毒、Snapshot-per-Session）
 │   ├── cli.ts              (244)       # CLI 与 `serve` 入口、实时缓存命中率与 TTY/非 TTY HITL
 │   ├── provider.ts         (259)       # Chat Completions + Responses API 双适配、MockReplay、消息清洗
 │   ├── mcp-bridge.ts       (290)       # 可选 stdio MCP 懒加载桥接器（2 固定元工具 + 动态 HITL）
-│   ├── loop.ts             (305)       # 双层 agentLoop、3 连败熔断器、Turn-1 前缀重建与预热压缩调度
+│   ├── loop.ts             (311)       # 双层 agentLoop、3 连败熔断器、Turn-1 重建与工具后预热调度
 │   ├── session.ts          (384)       # Append-only JSONL 持久化、崩溃孤儿自愈、单调 seq 与跨重启恢复
-│   ├── context.ts          (642)       # SHA-256 前缀守护、UTF-8 落盘、60%/75% 6 要素增量压缩
+│   ├── context.ts          (981)       # SHA-256 前缀守护、UTF-8 落盘、L1 观察遮蔽与智能 L2 压缩
 │   ├── server.ts          (1207)       # 原生 node:http 多会话 SSE 服务端、TTL 混合重建、CSRF 与异步 HITL
 │   └── dashboard.ts       (2310)       # 零构建三栏双语可观测与 HITL 控制台（纯 HTML/CSS/JS）
-├── tests/                              # 85 条确定性 node:test 测试，覆盖 13 个套件（无需 API Key）
-│   ├── planb.test.ts        (30)       # 预热、原子切换、阻塞遥测、取消传播、按证据路由及回放
+├── tests/                              # 90 条确定性 node:test 测试，覆盖 13 个套件（无需 API Key）
+│   ├── planb.test.ts        (35)       # L1 遮蔽、智能 L2 守卫、原子切换、阻塞遥测与按证据路由
 │   ├── runtime.test.ts      (27)       # 核心不变量、崩溃孤儿自愈、Turn-1 前缀重建、熔断器与双协议
 │   ├── server.test.ts       (11)       # 多会话 SSE/Last-Event-ID、TTL 混合重建、CSRF/415/413 与异步 HITL
 │   ├── mcp-bridge.test.ts    (5)       # 真实 stdio MCP 握手、-92.2% 前缀降幅、零漂移与 HITL
@@ -155,7 +157,7 @@ mini-release-harness/
 ### 活体规范与归档报告
 
 - **活体领域规范**（新会话按需只读对应域）：[agent-runtime](./openspec/specs/agent-runtime/spec.md) · [release-tools](./openspec/specs/release-tools/spec.md) · [context-compaction](./openspec/specs/context-compaction/spec.md) · [mcp-lazy-loading](./openspec/specs/mcp-lazy-loading/spec.md) · [offline-dreaming](./openspec/specs/offline-dreaming/spec.md) · [http-sse-dashboard](./openspec/specs/http-sse-dashboard/spec.md) · [eval-harness](./openspec/specs/eval-harness/spec.md)
-- **归档变更与实测报告**（日常默认不读，审计历史时查阅）：[v1 初始架构](./openspec/changes/archive/2026-12-13-bootstrap-v1/proposal.md) · [v3 服务端与控制台](./openspec/changes/archive/2026-12-27-v3-runtime-server-dashboard/proposal.md) · [v3 Plan B 设计](./openspec/changes/archive/2026-12-27-v3-planb-preemptive-compaction-dual-routing/design.md) · [Plan B A/B/C 实测报告](./openspec/changes/archive/2026-12-27-v3-planb-preemptive-compaction-dual-routing/evaluation.md) · [v3 崩溃自愈与前缀重建](./openspec/changes/archive/2026-12-27-v3-crash-heal-prefix-rebase/proposal.md)
+- **归档变更与实测报告**（日常默认不读，审计历史时查阅）：[v1 初始架构](./openspec/changes/archive/2026-12-13-bootstrap-v1/proposal.md) · [v3 服务端与控制台](./openspec/changes/archive/2026-12-27-v3-runtime-server-dashboard/proposal.md) · [v3 Plan B 设计](./openspec/changes/archive/2026-12-27-v3-planb-preemptive-compaction-dual-routing/design.md) · [Plan B A/B/C 实测报告](./openspec/changes/archive/2026-12-27-v3-planb-preemptive-compaction-dual-routing/evaluation.md) · [v3 崩溃自愈与前缀重建](./openspec/changes/archive/2026-12-27-v3-crash-heal-prefix-rebase/proposal.md) · [v3 两阶段上下文瘦身](./openspec/changes/archive/2026-12-27-v3-two-stage-observation-masking/evaluation.md)
 
 ### 安全红线
 

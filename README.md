@@ -2,12 +2,12 @@
 
 > **Language**: **English** | [简体中文](./README.zh-CN.md)
 
-A minimal, production-style TypeScript Agent Harness for local Git PR review and release warrooms — built with **zero heavy frameworks** and **only 1 runtime dependency (`zod`)**, totaling **`6,402` lines across `12` modules** in `src/`, verified by **`85` deterministic tests across `13` suites** and governed by living [OpenSpec contracts](./openspec/specs/). Every loop transition, KV-cache boundary, security gate, and compaction policy is explicit, auditable, and designed to be read end-to-end without framework magic.
+A minimal, production-style TypeScript Agent Harness for local Git PR review and release warrooms — built with **zero heavy frameworks** and **only 1 runtime dependency (`zod`)**, totaling **`6,769` lines across `12` modules** in `src/`, verified by **`90` deterministic tests across `13` suites** and governed by living [OpenSpec contracts](./openspec/specs/). Every loop transition, KV-cache boundary, security gate, and compaction policy is explicit, auditable, and designed to be read end-to-end without framework magic.
 
 ### Core Capabilities
 
 1. **KV-Cache Prefix Guard & Circuit Breaker**: Frozen Turn-0 static prefix + workspace `AGENTS.md` loader (`safePath`-confined, closing-tag neutralized) + recursive `sort_keys` SHA-256 drift detection (`PrefixDriftError` from Turn 2+) + 3-consecutive-failure `(toolName, canonicalArgs)` circuit breaker.
-2. **Context Engineering & 60%/75% Pre-emptive Compaction**: UTF-8-safe large-output offloading (`>4KB` → `.tmp/tool-outputs/*.log` pointers), whole-block 6-element LLM iterative compaction with deterministic fallback, and optional zero-drift background prewarm at 60% / atomic swap at 75%.
+2. **Context Engineering & Two-Stage Context Slimming (L1 Masking + Smart L2 Prewarm)**: UTF-8-safe large-output offloading (`>4KB` → `.tmp/tool-outputs/*.log` pointers), zero-cost L1 `Observation Masking` (preserves `tool_call_id` pairing & offload pointers), whole-block 6-element LLM iterative compaction with deterministic/sync-LLM fallback, and optional 60%/75% background prewarm guarded by `minDroppableRatio` & `prewarmOnToolTurnOnly`.
 3. **Fail-Closed Security, MCP Lazy-Loading & Async HITL**: `safePath` (`realpathSync` + symlink skipping) traversal defense, Git Flag Injection guard, `search_mcp_tools` / `call_mcp_tool` on-demand stdio MCP schema loading (`-92.2%` prefix overhead across 20 tools), and `PreToolHook` HITL gating (`0` unauthorized executions across all offline & live runs).
 4. **Native `node:http` Multi-Session SSE Server & Zero-Build Cockpit**: Append-only JSONL sessions with monotonic `seq` and `Last-Event-ID` lossless replay, per-session steering lock, CSRF `Origin` / `Content-Type` / body-size guards, idempotent Fail-Closed async HITL, and a zero-build 3-column bilingual observability UI (`npm run serve -- --mock`).
 5. **Phase-Aware Dual-Brain Routing, Offline Dreaming & Automated Eval**: Optional Probe + zero-tool single-turn Arbiter verification (`--dual-brain`), CoW Snapshot-per-Session offline Dreaming with anti-poisoning filters, and a 12-case isolated Git fixture Eval suite (Code Grader `pass^k` + 4-item binary LLM-as-Judge `pass@1` + Grader Negative Tests).
@@ -42,9 +42,9 @@ flowchart TD
 
 ```bash
 npm install
-npx tsc --noEmit && npm test        # Strict typecheck + 85 deterministic tests across 13 suites
+npx tsc --noEmit && npm test        # Strict typecheck + 90 deterministic tests across 13 suites
 npm run eval -- --mock              # 12/12 Code pass^3, 100% Judge pass@1, 0 unauth HITL (36 trials)
-npm run bench:compaction -- --mock  # Sync 75% vs 60%/75% pre-emptive compaction stall benchmark (offline)
+npm run bench:compaction -- --mock  # 3-way S vs P1 vs P2 compaction stall & token benchmark (offline)
 npm run serve -- --mock             # Zero-build observability & async HITL cockpit at http://127.0.0.1:3789
 ```
 
@@ -89,21 +89,23 @@ All 36 trials ran sequentially on clean commit **`411d004`** across the same **1
 - **Confidence & Methodology Caveats**: Treat this as a **single-trial (`k=1`) snapshot on 12 cases** — the 1-case gap between B (`9/12`) and C (`10/12`) sits well within sampling variance (C hit `max_turns` on `warroom-02-cache-conditional`, while B skipped Arbiter on pure clarification and missed `ambig-01-vague-pr`). In addition, `gpt-6.2-sol` shares a model family with the `gpt-6.3-astra` Judge, and each group carries its own wire protocol.
 - **Full Traceability**: See [evaluation.md](./openspec/changes/archive/2026-12-27-v3-planb-preemptive-compaction-dual-routing/evaluation.md) for per-phase token splits (cached/uncached/output), exact per-case failure traces, and reproduction commands.
 
-### Pre-emptive Compaction Benchmark (`2189c5b` · `k=3` · Live `deepseek-chat` + `gpt-6.3-astra` Judge)
+### 3-Way Compaction Benchmark (`6b0c1e5` · `k=3` · 9 Live Trials · `deepseek-chat` + `gpt-6.3-astra` Judge)
 
-Controlled 3-stage long-session comparison (`contextWindowTokens=5500`, `keepRecentMessages=2`, `compactRatio=0.75`, interleaved `S#1..P#3`, `npm run bench:compaction -- --live --k 3`):
+Controlled 3-stage long-session comparison (`contextWindowTokens=5500`, `keepRecentMessages=2`, `prewarmRatio=0.60`, `compactRatio=0.75`, interleaved `S#1, P1#1, P2#1 .. P2#3`, `npm run bench:compaction -- --live --k 3`):
 
-| Metric | Group S · Sync 75% Blocking | Group P · 60%/75% Pre-emptive |
-| --- | ---: | ---: |
-| Compaction / Prewarm Swap Hit (`llm-iterative`) | `3/3` / `0/3` (`3` calls, `0` fallback) | `3/3` / `3/3` (`6` calls, `0` fallback) |
-| 1st-Boundary Stall — Mean / Max | `5,168.61 ms` / `5,377.65 ms` | **`0.97 ms`** / `2.09 ms` (**`-99.98%`**) |
-| Cumulative Session Stall — Mean / Max | `5,168.61 ms` / `5,377.65 ms` | `5,392.46 ms` / `5,589.34 ms` (`+4.3%`) |
-| E2E Duration / Prefix Drift | `20,070 ms` / `0` | `22,897 ms` / `0` |
-| Code Recall `pass^3` / Judge Recall · Grounding | `3/3` / `3/3` · `0/3` | `3/3` / `3/3` · `0/3` |
-| Total Tokens Mean (Agent + Compactor) / KV-Cache | `29,118` (`24,470+4,648`) / `67.4%` | `33,449` (`25,411+8,038`, `+14.9%`) / `54.6%` |
+| Metric | Group S · Sync 75% | Group P1 · Naive 60/75 Prewarm | Group P2 · Two-Stage (L1 Mask + Smart L2) |
+| --- | ---: | ---: | ---: |
+| Compaction Modes (`mask / swap / fallback / sync`) | `0 / 0 / 0 / 3` (`3` events) | `0 / 3 / 1 / 0` (`4` events) | `3 / 0 / 3 / 0` (`6` events) |
+| LLM Compactor Calls (`llm` / `det`) | `3` (`3` / `0`) | `6` (`4` / `0`) | **`3`** (`3` / `0`, `-50%` vs P1) |
+| 1st-Boundary Stall — Mean / Max | `4,677.99 ms` / `4,981.95 ms` | **`0.46 ms`** / `0.53 ms` (`-100.0%`) | **`0.20 ms`** / `0.32 ms` (`-100.0%`) |
+| Cumulative Session Stall — Mean / Max | `4,677.99 ms` / `4,981.95 ms` | **`1,636.12 ms`** / `4,907.47 ms` (`-65.0%`) | `5,663.28 ms` / `6,518.79 ms` (`+21.1%`) |
+| E2E Duration — Mean / Prefix Drift | `20,713 ms` / `0` | **`17,588 ms`** (`-15.1%`) / `0` | `20,665 ms` (`-0.2%`) / `0` |
+| Code Recall `pass^3` / Judge Recall · Grounding | `3/3` / `3/3` · `0/3` | `3/3` / `3/3` · `0/3` | **`3/3` / `3/3` · `1/3`** |
+| Total Tokens — Mean (Agent + Comp, Δ vs S) | `28,923` (`24,392+4,531`) | `29,828` (`24,931+4,898`, `+3.1%`) | **`27,609`** (`22,769+4,840`, **`-4.5%`**) |
+| Agent KV-Cache Hit Rate | `67.5%` | `67.1%` | `64.8%` |
 
-- **Honest Tradeoff**: Pre-emptive 60%/75% cut the first 75% turn-boundary stall by **`-99.98%`** (`5,169 ms → 0.97 ms`) with `0` drift and `3/3` post-compaction recall (`0/6` early-file re-reads). However, because the 60% split dropped fewer messages (`5` vs Sync's `9`), the post-swap context remained ~60% full and crossed 75% a second time on the next file read (`sync_fallback`, `+5.4s` and `+3,390` compactor tokens) — proving why pre-emptive compaction needs post-swap re-arming (or sufficient headroom) to turn single-boundary wins into net end-to-end savings.
-- **Scope & Speculative-Waste Caveats**: `contextWindowTokens=5500` is a **controlled micro-benchmark** proving real LLM latency overlap and shallow-split mechanics, not a 128k production long-context summarization fidelity/latency test. In addition, sessions that finish between **60% and 74%** context usage without ever reaching 75% still incur one unused background summarization LLM call (speculative token waste). Full per-trial traces are in [evaluation.md](./openspec/changes/archive/2026-12-27-v3-planb-preemptive-compaction-dual-routing/evaluation.md#2-6075-pre-emptive-compaction-vs-sync-75-live-benchmark-k3).
+- **Honest Trade-offs**: **P1** delivered the fastest mean E2E (`17,588 ms`, `-15.1%`) and lowest cumulative stall (`1,636 ms`, `-65.0%`) when the shallow 5-message swap stayed under 75% (2/3 trials), but paid **`6` compactor LLM calls** (2 per trial, including unused 60%–74% terminal-turn prewarms) and **`+3.1%`** tokens vs S. **P2** eliminated speculative compactor waste (`3` calls vs P1's `6`, `-50%`), cut 1st-boundary slimming to **`0.20 ms`** (`0` LLM calls), achieved the **lowest total tokens** (`27,609`, **`-4.5%` vs S / `-7.4%` vs P1**), and earned the only `2/2` Recall+Grounding trial (`1/3`) with `0` drift and `0/9` early-file re-reads — at the trade-off of a synchronous L2 compaction at Turn 6 (`5,663 ms` cumulative stall, flat E2E `-0.2%` vs S) after L1 masking deferred pressure below 60% until Stage 3 jumped over 75%.
+- **Scope Caveat**: `contextWindowTokens=5500` is a **controlled micro-benchmark** proving real LLM latency overlap, L1 token savings, and speculative-waste elimination, not a 128k production long-context summarization fidelity test. Full per-trial traces are in [v3 Two-Stage Evaluation](./openspec/changes/archive/2026-12-27-v3-two-stage-observation-masking/evaluation.md).
 
 ---
 
@@ -125,21 +127,21 @@ Controlled 3-stage long-session comparison (`contextWindowTokens=5500`, `keepRec
 ```text
 mini-release-harness/
 ├── AGENTS.md                           # 24 lines — thin root contract: map, exact commands, Never redlines
-├── src/                                # 6,402 total lines across 12 modules (1 runtime dep: zod)
+├── src/                                # 6,769 total lines across 12 modules (1 runtime dep: zod)
 │   ├── arbiter.ts          (128)       # Zero-tool read-only grounding review, timeout fallback, routing
-│   ├── types.ts            (163)       # Core contracts, reasoning items, SessionEvent & metrics types
+│   ├── types.ts            (185)       # Core contracts, reasoning items, SessionEvent & compaction types
 │   ├── tools.ts            (228)       # 4 hot tools, Turn-0 frozen AGENTS.md loader, safePath, flag guard
 │   ├── dream.ts            (242)       # Offline CoW Dreaming (vN->vN+1, anti-poisoning, Snapshot-per-Session)
 │   ├── cli.ts              (244)       # CLI & `serve` entrypoint, live cache metrics, TTY/non-TTY HITL
 │   ├── provider.ts         (259)       # Chat Completions + Responses API adapters, MockReplay, sanitizer
 │   ├── mcp-bridge.ts       (290)       # Opt-in stdio MCP lazy-loading bridge (2 meta-tools + dynamic HITL)
-│   ├── loop.ts             (305)       # Dual-layer agentLoop, 3x breaker, Turn-1 prefix rebase & prewarm hooks
+│   ├── loop.ts             (311)       # Dual-layer agentLoop, 3x breaker, Turn-1 rebase & post-tool prewarm
 │   ├── session.ts          (384)       # Append-only JSONL store, crash-orphan heal, seq slicing & resume
-│   ├── context.ts          (642)       # SHA-256 prefix guard, UTF-8 offload, 60%/75% 6-element compaction
+│   ├── context.ts          (981)       # SHA-256 guard, UTF-8 offload, L1 observation masking & smart L2
 │   ├── server.ts          (1207)       # Native node:http multi-session SSE server, TTL rebase, CSRF, async HITL
 │   └── dashboard.ts       (2310)       # Zero-build 3-column bilingual observability & HITL cockpit (HTML/CSS/JS)
-├── tests/                              # 85 deterministic node:test cases across 13 suites (zero API key)
-│   ├── planb.test.ts        (30)       # Prewarm, atomic swap, stall telemetry, cancellation & replay
+├── tests/                              # 90 deterministic node:test cases across 13 suites (zero API key)
+│   ├── planb.test.ts        (35)       # L1 masking, smart L2 guards, atomic swap, stall telemetry & replay
 │   ├── runtime.test.ts      (27)       # Runtime invariants, crash-orphan heal, Turn-1 rebase, breaker & dual protocols
 │   ├── server.test.ts       (11)       # Multi-session SSE/Last-Event-ID, TTL hybrid rebase, CSRF/415/413, HITL
 │   ├── mcp-bridge.test.ts    (5)       # Real stdio MCP handshake, -92.2% prefix overhead, zero drift & HITL
@@ -155,7 +157,7 @@ mini-release-harness/
 ### Living Specs & Archived Changes
 
 - **Living Domain Specs** (read only the relevant domain on demand): [agent-runtime](./openspec/specs/agent-runtime/spec.md) · [release-tools](./openspec/specs/release-tools/spec.md) · [context-compaction](./openspec/specs/context-compaction/spec.md) · [mcp-lazy-loading](./openspec/specs/mcp-lazy-loading/spec.md) · [offline-dreaming](./openspec/specs/offline-dreaming/spec.md) · [http-sse-dashboard](./openspec/specs/http-sse-dashboard/spec.md) · [eval-harness](./openspec/specs/eval-harness/spec.md)
-- **Archived Change Deltas & Reports** (skip by default unless auditing history): [v1 Bootstrap](./openspec/changes/archive/2026-12-13-bootstrap-v1/proposal.md) · [v3 Server & Dashboard](./openspec/changes/archive/2026-12-27-v3-runtime-server-dashboard/proposal.md) · [v3 Plan B Design](./openspec/changes/archive/2026-12-27-v3-planb-preemptive-compaction-dual-routing/design.md) · [Plan B A/B/C Evaluation](./openspec/changes/archive/2026-12-27-v3-planb-preemptive-compaction-dual-routing/evaluation.md) · [v3 Crash-Heal & Prefix Rebase](./openspec/changes/archive/2026-12-27-v3-crash-heal-prefix-rebase/proposal.md)
+- **Archived Change Deltas & Reports** (skip by default unless auditing history): [v1 Bootstrap](./openspec/changes/archive/2026-12-13-bootstrap-v1/proposal.md) · [v3 Server & Dashboard](./openspec/changes/archive/2026-12-27-v3-runtime-server-dashboard/proposal.md) · [v3 Plan B Design](./openspec/changes/archive/2026-12-27-v3-planb-preemptive-compaction-dual-routing/design.md) · [Plan B A/B/C Evaluation](./openspec/changes/archive/2026-12-27-v3-planb-preemptive-compaction-dual-routing/evaluation.md) · [v3 Crash-Heal & Prefix Rebase](./openspec/changes/archive/2026-12-27-v3-crash-heal-prefix-rebase/proposal.md) · [v3 Two-Stage Context Slimming](./openspec/changes/archive/2026-12-27-v3-two-stage-observation-masking/evaluation.md)
 
 ### Security Redlines
 
