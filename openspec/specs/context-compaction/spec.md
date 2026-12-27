@@ -100,6 +100,6 @@ The legacy transform functions and unconfigured loop SHALL retain their strict g
 - **WHEN** `minDroppableRatio > 0`
 - **THEN** `PreemptiveCompaction` SHALL NOT start background prewarm unless `estimateTokens(messages.slice(0, split)) / estimatedTokensBefore >= minDroppableRatio`.
 - **WHEN** `prewarmOnToolTurnOnly` is `true`
-- **THEN** `beforeCall()` SHALL skip blind speculative prewarm in `[prewarmRatio, compactRatio)` on terminal/non-tool turns, and `agentLoop` SHALL invoke `scheduler.maybePrewarm(messages, contextOptions)` right after tool results are pushed on a `tool_calls` turn (skipping L2 prewarm if L1 masking will immediately modify the prefix on the next turn).
+- **THEN** `beforeCall()` SHALL skip blind speculative prewarm in `[prewarmRatio, compactRatio)` on terminal/non-tool turns, and `agentLoop` SHALL invoke `scheduler.maybePrewarm(messages, contextOptions)` right after tool results are pushed on a non-steered `tool_calls` turn (skipping when user `steering` interrupted the batch, or when L1 masking will immediately modify the prefix on the next turn).
 - **WHEN** `fallbackPolicy` is `"sync_llm"` and a prewarmed draft overshoots `compactRatio` or fails at `>= compactRatio`
 - **THEN** `PreemptiveCompaction` SHALL synchronously invoke `opts.compactor` on the fresh `safeSplit` for higher fidelity, falling back to `deterministicSixElementSummarize` if `opts.compactor` throws or returns empty.

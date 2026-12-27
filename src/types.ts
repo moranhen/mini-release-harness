@@ -57,6 +57,34 @@ export interface ObservationMaskingConfig {
   minCharsToMask?: number;
 }
 
+export interface CompactionTraceEvent {
+  phase: "before_call" | "post_tool";
+  estimatedTokens: number;
+  ratio: number;
+  action:
+    | "noop"
+    | "l1_masked"
+    | "l1_masked_and_prewarmed"
+    | "l2_prewarm_started"
+    | "l2_prewarm_skipped"
+    | "l2_swapped"
+    | "l2_sync_fallback"
+    | "l2_sync_blocking";
+  skipReason?:
+    | "below_prewarm_ratio"
+    | "above_compact_ratio"
+    | "draft_exists"
+    | "tool_turn_only"
+    | "l1_will_mask"
+    | "min_droppable_ratio"
+    | "no_safe_split"
+    | "steering_active"
+    | "aborted";
+  droppableRatio?: number;
+  postMaskTokens?: number;
+  postMaskRatio?: number;
+}
+
 export interface PreemptiveCompactionConfig {
   enabled?: boolean;
   prewarmRatio?: number;
@@ -69,6 +97,8 @@ export interface PreemptiveCompactionConfig {
   prewarmOnToolTurnOnly?: boolean;
   /** Strategy on M2 overshoot or prewarm failure at >= compactRatio (default: "deterministic") */
   fallbackPolicy?: "deterministic" | "sync_llm";
+  /** Optional observability hook invoked on each before_call / post_tool compaction evaluation */
+  onTrace?: (event: CompactionTraceEvent) => void;
 }
 export interface ArbiterConfig { provider: LLMProvider; model?: string; timeoutMs?: number }
 export interface PhaseRoute {

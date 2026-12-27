@@ -6,9 +6,9 @@
  */
 import { GroundingEvidence } from "./arbiter.js";
 import { cacheRate, sumUsage } from "./provider.js";
-import { buildUserMessageWithMetadata, canonicalizeTools, computePrefixHash, PrefixDriftError, PreemptiveCompaction, sortKeysDeep, transformContextAsync, truncateAndOffload, type CompactionSummarizer } from "./context.js";
+import { buildUserMessageWithMetadata, canonicalizeTools, computePrefixHash, estimateTokens, PrefixDriftError, PreemptiveCompaction, sortKeysDeep, transformContextAsync, truncateAndOffload, type CompactionSummarizer } from "./context.js";
 import type { SessionStore } from "./session.js";
-import type { AgentMessage, ArbiterConfig, LLMProvider, LoopResult, ObservationMaskingConfig, PhaseRoute, PreemptiveCompactionConfig, PreToolHook, ToolCall, ToolContext, ToolDef, UsageStats } from "./types.js";
+import type { AgentMessage, ArbiterConfig, CompactionTraceEvent, LLMProvider, LoopResult, ObservationMaskingConfig, PhaseRoute, PreemptiveCompactionConfig, PreToolHook, ToolCall, ToolContext, ToolDef, UsageStats } from "./types.js";
 
 export interface PrefixRebaseOptions {
   cacheTtlMs?: number;
@@ -37,6 +37,7 @@ export interface AgentLoopOptions {
   compactor?: CompactionSummarizer;
   observationMasking?: ObservationMaskingConfig;
   preemptiveCompaction?: PreemptiveCompactionConfig;
+  onCompactionTrace?: (event: CompactionTraceEvent) => void;
   arbiter?: ArbiterConfig;
   offloadMaxBytes?: number;
   offloadDir?: string;
@@ -185,6 +186,7 @@ async function runLoop(opts: AgentLoopOptions, scheduler?: PreemptiveCompaction)
         keepRecentMessages: opts.keepRecentMessages,
         compactor: opts.compactor,
         observationMasking: opts.observationMasking ?? opts.preemptiveCompaction?.observationMasking,
+        onTrace: opts.onCompactionTrace ?? opts.preemptiveCompaction?.onTrace,
         signal: opts.signal,
       };
       const comp = scheduler ? await scheduler.beforeCall(messages, contextOptions) : await transformContextAsync(messages, contextOptions);
@@ -283,9 +285,24 @@ async function runLoop(opts: AgentLoopOptions, scheduler?: PreemptiveCompaction)
         consecutiveFailures = 0;
         pushMsg(buildUserMessageWithMetadata(steering, getMeta()));
       }
-      // tool_calls 回合完成后必然存在下一轮 LLM 调用：当启用 prewarmOnToolTurnOnly 时在此精准触发后台预热，消除 60%-74% 终结回合投机浪费
+      // tool_calls 回合完成后必然存在下一轮 LLM 调用：当启用 prewarmOnToolTurnOnly 且未被 steering 打断时在此精准触发后台预热，消除 60%-74% 终结回合投机浪费
       if (scheduler?.prewarmOnToolTurnOnly && turns < maxTurns && !opts.signal?.aborted) {
-        scheduler.maybePrewarm(messages, contextOptions);
+        if (steering) {
+          const traceHook = opts.onCompactionTrace ?? opts.preemptiveCompaction?.onTrace;
+          if (traceHook) {
+            const est = estimateTokens(messages, sysPrompt);
+            const win = opts.contextWindowTokens ?? 32_000;
+            traceHook({
+              phase: "post_tool",
+              estimatedTokens: est,
+              ratio: Number((est / win).toFixed(4)),
+              action: "l2_prewarm_skipped",
+              skipReason: "steering_active",
+            });
+          }
+        } else {
+          scheduler.maybePrewarm(messages, contextOptions);
+        }
       }
     }
 

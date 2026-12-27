@@ -8,7 +8,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import type { AgentMessage, CompactionMode, LLMProvider, ObservationMaskingConfig, PreemptiveCompactionConfig, ToolDef, WireToolDef } from "./types.js";
+import type { AgentMessage, CompactionMode, CompactionTraceEvent, LLMProvider, ObservationMaskingConfig, PreemptiveCompactionConfig, ToolDef, WireToolDef } from "./types.js";
 
 // 前缀漂移显式异常：一旦第 2 轮起前缀 sha256 变化即快速暴露，避免线上静默丢失 70%+ 的 KV-Cache 命中率
 export class PrefixDriftError extends Error {
@@ -129,6 +129,7 @@ export interface TransformContextOptions {
 export interface TransformContextAsyncOptions extends TransformContextOptions {
   compactor?: CompactionSummarizer;
   observationMasking?: ObservationMaskingConfig;
+  onTrace?: (event: CompactionTraceEvent) => void;
   signal?: AbortSignal;
 }
 
@@ -622,6 +623,14 @@ export async function transformContextAsync(messages: AgentMessage[], opts: Tran
       l1MaskedToolCallIds = maskRes.maskedToolCallIds;
       if (maskRes.estimatedTokensAfter <= windowTokens * compactThreshold) {
         const compactionStallMs = Math.max(0, Number((performance.now() - started).toFixed(2)));
+        opts.onTrace?.({
+          phase: "before_call",
+          estimatedTokens: initialTokens,
+          ratio: Number((initialTokens / windowTokens).toFixed(4)),
+          action: "l1_masked",
+          postMaskTokens: maskRes.estimatedTokensAfter,
+          postMaskRatio: Number((maskRes.estimatedTokensAfter / windowTokens).toFixed(4)),
+        });
         return {
           messages: workingMessages,
           compacted: true,
@@ -641,8 +650,17 @@ export async function transformContextAsync(messages: AgentMessage[], opts: Tran
   }
 
   const { estimatedTokensBefore, split } = findCompactionSplit(workingMessages, opts);
+  const initialRatio = Number((initialTokens / windowTokens).toFixed(4));
   if (split === 0) {
     if (l1MaskedCount > 0) {
+      opts.onTrace?.({
+        phase: "before_call",
+        estimatedTokens: initialTokens,
+        ratio: initialRatio,
+        action: "l1_masked",
+        postMaskTokens: estimatedTokensBefore,
+        postMaskRatio: Number((estimatedTokensBefore / windowTokens).toFixed(4)),
+      });
       const compactionStallMs = Math.max(0, Number((performance.now() - started).toFixed(2)));
       return {
         messages: workingMessages,
@@ -659,6 +677,13 @@ export async function transformContextAsync(messages: AgentMessage[], opts: Tran
         maskedToolCallIds: l1MaskedToolCallIds,
       };
     }
+    opts.onTrace?.({
+      phase: "before_call",
+      estimatedTokens: initialTokens,
+      ratio: initialRatio,
+      action: "noop",
+      skipReason: estimatedTokensBefore <= windowTokens * compactThreshold ? "below_prewarm_ratio" : "no_safe_split",
+    });
     return { messages, compacted: false, droppedCount: 0, estimatedTokensBefore: initialTokens, summary: "" };
   }
   const dropped = workingMessages.slice(0, split);
@@ -667,6 +692,7 @@ export async function transformContextAsync(messages: AgentMessage[], opts: Tran
   if (!opts.compactor) {
     const summary = summarizeBlock(dropped);
     const compactionStallMs = Math.max(0, Number((performance.now() - started).toFixed(2)));
+    opts.onTrace?.({ phase: "before_call", estimatedTokens: initialTokens, ratio: initialRatio, action: "l2_sync_blocking" });
     return {
       messages: mergeCompactedTail(summary, tail),
       compacted: true,
@@ -685,6 +711,14 @@ export async function transformContextAsync(messages: AgentMessage[], opts: Tran
   const summary = await summarizePrefix(dropped, opts.compactor, opts.signal);
   if (!summary) {
     if (l1MaskedCount > 0) {
+      opts.onTrace?.({
+        phase: "before_call",
+        estimatedTokens: initialTokens,
+        ratio: initialRatio,
+        action: "l1_masked",
+        postMaskTokens: estimatedTokensBefore,
+        postMaskRatio: Number((estimatedTokensBefore / windowTokens).toFixed(4)),
+      });
       const compactionStallMs = Math.max(0, Number((performance.now() - started).toFixed(2)));
       return {
         messages: workingMessages,
@@ -701,9 +735,11 @@ export async function transformContextAsync(messages: AgentMessage[], opts: Tran
         maskedToolCallIds: l1MaskedToolCallIds,
       };
     }
+    opts.onTrace?.({ phase: "before_call", estimatedTokens: initialTokens, ratio: initialRatio, action: "noop", skipReason: "no_safe_split" });
     return { messages, compacted: false, droppedCount: 0, estimatedTokensBefore: initialTokens, summary: "" };
   }
   const compactionStallMs = Math.max(0, Number((performance.now() - started).toFixed(2)));
+  opts.onTrace?.({ phase: "before_call", estimatedTokens: initialTokens, ratio: initialRatio, action: "l2_sync_blocking" });
   return {
     messages: mergeCompactedTail(summary, tail),
     compacted: true,
@@ -779,6 +815,7 @@ export class PreemptiveCompaction {
   readonly minDroppableRatio: number;
   readonly prewarmOnToolTurnOnly: boolean;
   readonly fallbackPolicy: "deterministic" | "sync_llm";
+  readonly onTrace?: (event: CompactionTraceEvent) => void;
 
   constructor(config: PreemptiveCompactionConfig) {
     this.prewarmRatio = config.prewarmRatio ?? 0.60;
@@ -796,6 +833,7 @@ export class PreemptiveCompaction {
     }
     this.prewarmOnToolTurnOnly = config.prewarmOnToolTurnOnly ?? false;
     this.fallbackPolicy = config.fallbackPolicy ?? "deterministic";
+    this.onTrace = config.onTrace;
   }
 
   dispose(): void {
@@ -803,10 +841,17 @@ export class PreemptiveCompaction {
     this.draft = undefined;
   }
 
-  private canStartPrewarm(messages: AgentMessage[], split: number, estimatedTokensBefore: number): boolean {
-    if (!split || estimatedTokensBefore <= 0) return false;
-    if (this.minDroppableRatio <= 0) return true;
-    return estimateTokens(messages.slice(0, split)) / estimatedTokensBefore >= this.minDroppableRatio;
+  private evaluatePrewarmEligibility(messages: AgentMessage[], split: number, estimatedTokensBefore: number): { allowed: boolean; droppableRatio: number; skipReason?: "no_safe_split" | "min_droppable_ratio" } {
+    if (!split || estimatedTokensBefore <= 0) return { allowed: false, droppableRatio: 0, skipReason: "no_safe_split" };
+    const droppableRatio = Number((estimateTokens(messages.slice(0, split)) / estimatedTokensBefore).toFixed(4));
+    if (this.minDroppableRatio > 0 && droppableRatio < this.minDroppableRatio) {
+      return { allowed: false, droppableRatio, skipReason: "min_droppable_ratio" };
+    }
+    return { allowed: true, droppableRatio };
+  }
+
+  private emitTrace(opts: TransformContextAsyncOptions, event: CompactionTraceEvent): void {
+    (opts.onTrace ?? this.onTrace)?.(event);
   }
 
   private start(messages: AgentMessage[], splitIndex: number, opts: TransformContextAsyncOptions): CompactionDraft {
@@ -826,13 +871,28 @@ export class PreemptiveCompaction {
 
   // Invoked by agentLoop right after tool results are pushed on a tool_calls turn (when another LLM turn is guaranteed).
   maybePrewarm(messages: AgentMessage[], opts: TransformContextAsyncOptions): boolean {
-    if (opts.signal?.aborted) { this.dispose(); return false; }
-    if (this.draft && !matchesDraft(messages, this.draft)) this.dispose();
-    if (this.draft) return false;
     const windowTokens = opts.contextWindowTokens ?? 32_000;
     const estimatedTokensBefore = estimateTokens(messages, opts.systemPrompt);
     const ratio = estimatedTokensBefore / windowTokens;
-    if (ratio < this.prewarmRatio || ratio >= this.compactRatio) return false;
+    const roundedRatio = Number(ratio.toFixed(4));
+    if (opts.signal?.aborted) {
+      this.dispose();
+      this.emitTrace(opts, { phase: "post_tool", estimatedTokens: estimatedTokensBefore, ratio: roundedRatio, action: "l2_prewarm_skipped", skipReason: "aborted" });
+      return false;
+    }
+    if (this.draft && !matchesDraft(messages, this.draft)) this.dispose();
+    if (this.draft) {
+      this.emitTrace(opts, { phase: "post_tool", estimatedTokens: estimatedTokensBefore, ratio: roundedRatio, action: "l2_prewarm_skipped", skipReason: "draft_exists" });
+      return false;
+    }
+    if (ratio < this.prewarmRatio) {
+      this.emitTrace(opts, { phase: "post_tool", estimatedTokens: estimatedTokensBefore, ratio: roundedRatio, action: "l2_prewarm_skipped", skipReason: "below_prewarm_ratio" });
+      return false;
+    }
+    if (ratio >= this.compactRatio) {
+      this.emitTrace(opts, { phase: "post_tool", estimatedTokens: estimatedTokensBefore, ratio: roundedRatio, action: "l2_prewarm_skipped", skipReason: "above_compact_ratio" });
+      return false;
+    }
 
     // If L1 masking is enabled and will mask stale tool outputs on the upcoming beforeCall(),
     // skip starting an L2 draft on the unmasked prefix (which would immediately be invalidated).
@@ -847,21 +907,55 @@ export class PreemptiveCompaction {
           keepRecentToolResults: maskCfg.keepRecentToolResults,
           minCharsToMask: maskCfg.minCharsToMask,
         });
-        if (preview.masked) return false;
+        if (preview.masked) {
+          this.emitTrace(opts, {
+            phase: "post_tool",
+            estimatedTokens: estimatedTokensBefore,
+            ratio: roundedRatio,
+            action: "l2_prewarm_skipped",
+            skipReason: "l1_will_mask",
+            postMaskTokens: preview.estimatedTokensAfter,
+            postMaskRatio: Number((preview.estimatedTokensAfter / windowTokens).toFixed(4)),
+          });
+          return false;
+        }
       }
     }
 
     const split = safeSplit(messages, opts.keepRecentMessages);
-    if (!this.canStartPrewarm(messages, split, estimatedTokensBefore)) return false;
+    const check = this.evaluatePrewarmEligibility(messages, split, estimatedTokensBefore);
+    if (!check.allowed) {
+      this.emitTrace(opts, {
+        phase: "post_tool",
+        estimatedTokens: estimatedTokensBefore,
+        ratio: roundedRatio,
+        action: "l2_prewarm_skipped",
+        skipReason: check.skipReason,
+        droppableRatio: check.droppableRatio,
+      });
+      return false;
+    }
     this.draft = this.start(messages, split, opts);
+    this.emitTrace(opts, {
+      phase: "post_tool",
+      estimatedTokens: estimatedTokensBefore,
+      ratio: roundedRatio,
+      action: "l2_prewarm_started",
+      droppableRatio: check.droppableRatio,
+    });
     return true;
   }
 
   async beforeCall(messages: AgentMessage[], opts: TransformContextAsyncOptions): Promise<ScheduledResult> {
     const windowTokens = opts.contextWindowTokens ?? 32_000;
     const estimatedTokensBefore = estimateTokens(messages, opts.systemPrompt);
+    const initialRatio = Number((estimatedTokensBefore / windowTokens).toFixed(4));
     const unchanged: ScheduledResult = { messages, compacted: false, droppedCount: 0, estimatedTokensBefore, summary: "" };
-    if (opts.signal?.aborted) { this.dispose(); return unchanged; }
+    if (opts.signal?.aborted) {
+      this.dispose();
+      this.emitTrace(opts, { phase: "before_call", estimatedTokens: estimatedTokensBefore, ratio: initialRatio, action: "noop", skipReason: "aborted" });
+      return unchanged;
+    }
     if (this.draft && !matchesDraft(messages, this.draft)) this.dispose();
 
     const started = performance.now();
@@ -909,12 +1003,26 @@ export class PreemptiveCompaction {
           l1MaskedToolCallIds = maskRes.maskedToolCallIds;
           if (this.draft && !matchesDraft(workingMessages, this.draft)) this.dispose();
           if (ratio < this.compactRatio) {
+            let prewarmStarted = false;
+            let droppableRatio: number | undefined;
             if (ratio >= this.prewarmRatio && !this.draft && (!this.prewarmOnToolTurnOnly || workingMessages.at(-1)?.role === "tool")) {
               const split = safeSplit(workingMessages, opts.keepRecentMessages);
-              if (this.canStartPrewarm(workingMessages, split, workingTokens)) {
+              const check = this.evaluatePrewarmEligibility(workingMessages, split, workingTokens);
+              droppableRatio = check.droppableRatio;
+              if (check.allowed) {
                 this.draft = this.start(workingMessages, split, opts);
+                prewarmStarted = true;
               }
             }
+            this.emitTrace(opts, {
+              phase: "before_call",
+              estimatedTokens: estimatedTokensBefore,
+              ratio: initialRatio,
+              action: prewarmStarted ? "l1_masked_and_prewarmed" : "l1_masked",
+              postMaskTokens: workingTokens,
+              postMaskRatio: Number(ratio.toFixed(4)),
+              ...(droppableRatio !== undefined ? { droppableRatio } : {}),
+            });
             return makeMaskResult();
           }
         }
@@ -922,14 +1030,25 @@ export class PreemptiveCompaction {
     }
 
     // Stage L2: Pre-emptive Background Compaction & Atomic Swap
-    if (ratio < this.prewarmRatio) return unchanged;
+    if (ratio < this.prewarmRatio) {
+      this.emitTrace(opts, { phase: "before_call", estimatedTokens: estimatedTokensBefore, ratio: initialRatio, action: "noop", skipReason: "below_prewarm_ratio" });
+      return unchanged;
+    }
 
     const prewarmed = !!this.draft;
     if (ratio < this.compactRatio) {
-      if (!this.draft && !this.prewarmOnToolTurnOnly) {
+      if (this.draft) {
+        this.emitTrace(opts, { phase: "before_call", estimatedTokens: estimatedTokensBefore, ratio: initialRatio, action: "noop", skipReason: "draft_exists" });
+      } else if (this.prewarmOnToolTurnOnly) {
+        this.emitTrace(opts, { phase: "before_call", estimatedTokens: estimatedTokensBefore, ratio: initialRatio, action: "l2_prewarm_skipped", skipReason: "tool_turn_only" });
+      } else {
         const split = safeSplit(workingMessages, opts.keepRecentMessages);
-        if (this.canStartPrewarm(workingMessages, split, workingTokens)) {
+        const check = this.evaluatePrewarmEligibility(workingMessages, split, workingTokens);
+        if (check.allowed) {
           this.draft = this.start(workingMessages, split, opts);
+          this.emitTrace(opts, { phase: "before_call", estimatedTokens: estimatedTokensBefore, ratio: initialRatio, action: "l2_prewarm_started", droppableRatio: check.droppableRatio });
+        } else {
+          this.emitTrace(opts, { phase: "before_call", estimatedTokens: estimatedTokensBefore, ratio: initialRatio, action: "l2_prewarm_skipped", skipReason: check.skipReason, droppableRatio: check.droppableRatio });
         }
       }
       return unchanged;
@@ -937,7 +1056,17 @@ export class PreemptiveCompaction {
 
     if (!this.draft) {
       const split = safeSplit(workingMessages, opts.keepRecentMessages);
-      if (!split) return l1MaskedCount > 0 ? makeMaskResult() : unchanged;
+      if (!split) {
+        this.emitTrace(opts, {
+          phase: "before_call",
+          estimatedTokens: estimatedTokensBefore,
+          ratio: initialRatio,
+          action: l1MaskedCount > 0 ? "l1_masked" : "noop",
+          skipReason: "no_safe_split",
+          ...(l1MaskedCount > 0 ? { postMaskTokens: workingTokens, postMaskRatio: Number(ratio.toFixed(4)) } : {}),
+        });
+        return l1MaskedCount > 0 ? makeMaskResult() : unchanged;
+      }
       this.draft = this.start(workingMessages, split, opts);
     }
 
@@ -972,6 +1101,13 @@ export class PreemptiveCompaction {
     const compactionStallMs = Math.max(0, Number((performance.now() - started).toFixed(2)));
     const waitMs = Math.round(compactionStallMs);
     const compactionMode: CompactionMode = mode === "preemptive-swap" ? "preemptive_swap" : "sync_fallback";
+    this.emitTrace(opts, {
+      phase: "before_call",
+      estimatedTokens: estimatedTokensBefore,
+      ratio: initialRatio,
+      action: compactionMode === "preemptive_swap" ? "l2_swapped" : "l2_sync_fallback",
+      ...(l1MaskedCount > 0 ? { postMaskTokens: workingTokens, postMaskRatio: Number(ratio.toFixed(4)) } : {}),
+    });
     return {
       messages: candidate, compacted: true,
       droppedCount: split, estimatedTokensBefore, summary, mode, compactionMode, waitMs, compactionStallMs, prewarmTriggered: prewarmed,

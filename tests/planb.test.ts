@@ -12,7 +12,8 @@ import { createLlmIterativeCompactor, estimateTokens, maskStaleToolResults, Pree
 import { agentLoop } from "../src/loop.js";
 import { makeUsage, MockReplayProvider, OpenAICompatibleProvider, OpenAIResponsesProvider } from "../src/provider.js";
 import { estimateSessionCostUsd, SessionStore } from "../src/session.js";
-import type { AgentMessage, LLMProvider, ProviderResponse, ToolDef } from "../src/types.js";
+import type { AgentMessage, CompactionTraceEvent, LLMProvider, ProviderResponse, ToolDef } from "../src/types.js";
+import { gradeCompactionCode } from "../evals/bench-compaction.js";
 
 const root = mkdtempSync(path.join(tmpdir(), "planb-"));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -286,7 +287,21 @@ describe("Pre-emptive compaction", () => {
       assert.equal(r.prefixDriftCount, 0);
       assert.equal(r.codeGrade.passed, true);
       assert.equal(r.judgeGrade.passed, true);
+      assert.ok(Array.isArray(r.turnTraces) && r.turnTraces.length >= 6, "Expected per-turn utilization traces");
+      assert.ok(Array.isArray(r.expectedOffloadPointers) && r.expectedOffloadPointers.length >= 1);
+      assert.ok(r.finalText.includes(r.expectedOffloadPointers[0]), "Final text must cite the exact trial-specific offload pointer");
     }
+    // Strict negative check: generic/fabricated .tmp/ pointer must fail gradeCompactionCode
+    const badPointerGrade = gradeCompactionCode(
+      "REL-501 at src/payment.ts:42 with IdempotencyLockRaceException and .tmp/tool-outputs/fake-pointer.log => NO-GO",
+      "completed",
+      0,
+      1,
+      [".tmp/tool-outputs/real-trial-pointer.log"],
+      true,
+    );
+    assert.equal(badPointerGrade.passed, false);
+    assert.equal(badPointerGrade.checks.offloadPointerCited, false);
     assert.ok(syncRecs.every((r) => r.llmIterativeCompactionHit && !r.prewarmSwapHit));
     assert.ok(preRecs.every((r) => r.llmIterativeCompactionHit && r.prewarmSwapHit));
     assert.ok(p2Recs.every((r) => r.observationMaskingHit));
@@ -666,6 +681,36 @@ describe("Pre-emptive compaction", () => {
     assert.deepEqual(fallthrough.maskedToolCallIds, ["d1"]);
     assert.match(fallthrough.summary, /l2-after-l1/);
     sched2.dispose();
+  });
+
+  it("L2 prewarmOnToolTurnOnly skips maybePrewarm when steering interrupts a tool batch at 60%-74%", async () => {
+    const batch = call();
+    batch.message.tool_calls!.push({ ...batch.message.tool_calls![0]!, id: "second" });
+    const baseMsgs: AgentMessage[] = [
+      { role: "user", content: ("NEVER publish " + pointer + " ").padEnd(1800, "x") },
+      { role: "assistant", content: "ack" },
+      { role: "user", content: "inspect" },
+    ];
+    let compactorCalls = 0;
+    const traces: CompactionTraceEvent[] = [];
+    const res = await agentLoop({
+      ...common,
+      contextWindowTokens: 1000,
+      keepRecentMessages: 2,
+      messages: baseMsgs,
+      provider: new MockReplayProvider([batch, answer("steered reply")]),
+      tools: [{ ...read, execute: () => "m".repeat(520) }],
+      dequeueSteering: () => "stop and switch task",
+      preemptiveCompaction: { enabled: true, prewarmRatio: 0.60, compactRatio: 0.75, prewarmOnToolTurnOnly: true },
+      onCompactionTrace: (ev) => traces.push(ev),
+      compactor: () => { compactorCalls++; return "should-not-prewarm"; },
+    });
+    assert.equal(res.finalText, "steered reply");
+    assert.equal(compactorCalls, 0, "steering-interrupted tool turn must start 0 background prewarm calls");
+    assert.ok(
+      traces.some((t) => t.phase === "post_tool" && t.action === "l2_prewarm_skipped" && t.skipReason === "steering_active"),
+      "Trace must record steering_active skip reason on post_tool phase",
+    );
   });
 });
 

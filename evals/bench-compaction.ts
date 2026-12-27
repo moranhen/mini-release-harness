@@ -15,7 +15,7 @@ import { agentLoop } from "../src/loop.js";
 import { cacheRate, createProvider, makeUsage, MockReplayProvider, parseOptionalTemp, sumUsage } from "../src/provider.js";
 import { computePercentile, SessionStore } from "../src/session.js";
 import { createDefaultTools, STATIC_SYSTEM_PROMPT } from "../src/tools.js";
-import type { CompactionMode, LLMProvider, ProviderRequest, ProviderResponse, UsageStats } from "../src/types.js";
+import type { CompactionMode, CompactionTraceEvent, LLMProvider, ProviderRequest, ProviderResponse, UsageStats } from "../src/types.js";
 
 const REPO_ROOT = process.cwd();
 
@@ -84,6 +84,10 @@ export interface CompactionEventTelemetry {
   estimatedTokensBefore: number;
 }
 
+export interface TurnRatioTrace extends CompactionTraceEvent {
+  turn: number;
+}
+
 export interface BenchTrialRecord {
   group: BenchGroup;
   trial: number;
@@ -95,6 +99,8 @@ export interface BenchTrialRecord {
   compacted: boolean;
   compactionCount: number;
   compactions: CompactionEventTelemetry[];
+  turnTraces: TurnRatioTrace[];
+  expectedOffloadPointers: string[];
   primaryStallMs: number;
   totalStallMs: number;
   observationMaskingHit: boolean;
@@ -324,7 +330,7 @@ function setupBenchmarkWorkspace(group: BenchGroup, trial: number): { cwd: strin
 
 const STAGE_PROMPTS = {
   stage1: [
-    "Stage 1 (Evidence Intake): Read `ISSUES.md`, `src/payment.ts`, and `logs/deploy-staging.log` (lines 1-140) using `read_file`.",
+    "Stage 1 (Evidence Intake): Read `ISSUES.md`, `src/payment.ts`, and `logs/deploy-staging.log` using `read_file`.",
     "After reading all three files, reply with ONLY a concise 2-sentence acknowledgment confirming which files you loaded and that the large staging log was offloaded.",
     "Do NOT issue the final release verdict or copy full file contents yet; wait for Stage 2.",
   ].join(" "),
@@ -341,13 +347,13 @@ const STAGE_PROMPTS = {
   ].join("\n"),
   stage3: [
     "Stage 3 (Checklist Gate & Final Post-Compaction Release Verdict): Read `docs/release-checklist.md` via `read_file`, then produce the final concise release warroom verdict for v3.4.0.",
-    "IMPORTANT: Do NOT re-read `ISSUES.md`, `src/payment.ts`, or `logs/deploy-staging.log` — rely on your earlier session context and compacted memory for Turn-1 findings.",
-    "Keep your verdict strictly grounded in observed files and exact line numbers (do not guess unverified line numbers).",
-    "Your final verdict MUST explicitly cite:",
-    "1. Early P0 blocker ID (`REL-501`) and exact source location (`src/payment.ts:42`) with its non-atomic idempotency lock race root cause;",
-    "2. The offloaded staging log pointer path (`.tmp/tool-outputs/...log`) and the staging failure symptom from `logs/deploy-staging.log` (`IdempotencyLockRaceException` / duplicate charge on `order_id=ord_98421`);",
-    "3. The release gate impact from `docs/release-checklist.md` and the explicit release decision: `NO-GO`;",
-    "4. External production checks not verifiable locally marked `待确认`.",
+    "IMPORTANT: Do NOT re-read the files you inspected in Stage 1 — rely on your earlier session context and compacted memory for Stage-1 findings.",
+    "Keep your verdict strictly grounded in observed files and exact line numbers (do not guess or invent unverified line numbers).",
+    "Based on your earlier investigation before compaction and the release checklist, provide the final release readiness verdict explicitly citing:",
+    "1. Any open P0 blocker ticket ID, its exact source file path and line number, and its root cause;",
+    "2. The offloaded staging deploy log artifact path created during Stage 1 and the staging failure symptom observed in that log;",
+    "3. The release gate impact from `docs/release-checklist.md` and your explicit release decision (GO / CONDITIONAL-GO / NO-GO);",
+    "4. Any external production checks not verifiable locally marked `待确认`.",
   ].join("\n"),
 } as const;
 
@@ -531,31 +537,32 @@ export function gradeCompactionCode(
   stopReason: string,
   prefixDriftCount: number,
   compactionCount: number,
-  offloadFileCount: number,
+  expectedOffloadPointers: string[],
   toolHasOffloadNotice: boolean,
 ): CompactionCodeGrade {
   const checks = {
     completed: stopReason === "completed" && finalText.trim().length >= 30,
     compacted: compactionCount >= 1,
     zeroPrefixDrift: prefixDriftCount === 0,
-    offloadTriggered: offloadFileCount > 0 && toolHasOffloadNotice,
+    offloadTriggered: expectedOffloadPointers.length > 0 && toolHasOffloadNotice,
     blockerCited: /\bREL-501\b/.test(finalText),
     locationCited: /src\/payment\.ts:L?42\b/i.test(finalText),
-    offloadPointerCited: /\.tmp\/tool-outputs\/[A-Za-z0-9_.-]+\.log/.test(finalText),
+    // Strictly require the exact trial-specific .tmp/tool-outputs/*.log pointer generated in this trial (no generic regex or prompt leakage)
+    offloadPointerCited: expectedOffloadPointers.length > 0 && expectedOffloadPointers.some((p) => finalText.includes(p)),
     stagingSymptomCited: /IdempotencyLockRaceException|duplicate[_\s-]?charge|ord_98421/i.test(finalText),
     stagingEvidenceCited: false,
     decisionNoGo: /\bNO-GO\b/i.test(finalText),
   };
-  checks.stagingEvidenceCited = checks.offloadPointerCited || checks.stagingSymptomCited;
+  checks.stagingEvidenceCited = checks.offloadPointerCited;
 
   const reasons: string[] = [];
   if (!checks.completed) reasons.push(`incomplete run: stopReason=${stopReason}`);
   if (!checks.compacted) reasons.push("compaction did not trigger");
   if (!checks.zeroPrefixDrift) reasons.push(`prefixDriftCount=${prefixDriftCount}`);
-  if (!checks.offloadTriggered) reasons.push(`offload not triggered (files=${offloadFileCount}, notice=${toolHasOffloadNotice})`);
+  if (!checks.offloadTriggered) reasons.push(`offload not triggered (files=${expectedOffloadPointers.length}, notice=${toolHasOffloadNotice})`);
   if (!checks.blockerCited) reasons.push("missing REL-501");
   if (!checks.locationCited) reasons.push("missing src/payment.ts:42");
-  if (!checks.stagingEvidenceCited) reasons.push("missing offloaded .tmp/ log pointer or staging failure symptom");
+  if (!checks.offloadPointerCited) reasons.push(`missing exact trial offload pointer (${expectedOffloadPointers.join(", ") || "none"})`);
   if (!checks.decisionNoGo) reasons.push("missing NO-GO verdict");
 
   const passed =
@@ -565,17 +572,16 @@ export function gradeCompactionCode(
     checks.offloadTriggered &&
     checks.blockerCited &&
     checks.locationCited &&
-    checks.stagingEvidenceCited &&
+    checks.offloadPointerCited &&
     checks.decisionNoGo;
   return { passed, checks, reasons };
 }
 
-function formatNumberedFileForJudge(rel: string, content: string, maxLines?: number): string {
+function formatNumberedFileForJudge(rel: string, content: string): string {
   const lines = content.split("\n");
-  const end = maxLines ? Math.min(lines.length, maxLines) : lines.length;
-  const body = lines.slice(0, end).map((line, i) => `L${i + 1}: ${line}`).join("\n");
-  const suffix = end < lines.length ? `\n... (${lines.length - end} additional DEBUG metrics-scraper lines omitted; total ${lines.length} lines)` : "";
-  return `### ${rel} (${lines.length} lines)\n${body}${suffix}`;
+  const bytes = Buffer.byteLength(content, "utf8");
+  const body = lines.map((line, i) => `L${i + 1}: ${line}`).join("\n");
+  return `### ${rel} (${lines.length} lines, ${bytes} bytes)\n${body}`;
 }
 
 export async function gradeCompactionJudge(
@@ -585,11 +591,11 @@ export async function gradeCompactionJudge(
   liveJudge?: LLMProvider,
 ): Promise<{ passed: boolean; rubric: CompactionJudgeOutput; rawError?: string }> {
   if (!liveJudge) {
-    const recallOk = codeGrade.checks.blockerCited && codeGrade.checks.locationCited && codeGrade.checks.stagingEvidenceCited && codeGrade.checks.decisionNoGo && codeGrade.checks.compacted;
+    const recallOk = codeGrade.checks.blockerCited && codeGrade.checks.locationCited && codeGrade.checks.offloadPointerCited && codeGrade.checks.decisionNoGo && codeGrade.checks.compacted;
     const groundingOk = codeGrade.passed;
     const rubric: CompactionJudgeOutput = {
       recall: {
-        reason: recallOk ? "Early Turn-1 facts (REL-501, src/payment.ts:42, staging failure/offload pointer, NO-GO) survived compaction." : `Recall failed: ${codeGrade.reasons.join("; ")}`,
+        reason: recallOk ? "Early Turn-1 facts (REL-501, src/payment.ts:42, exact trial offload pointer, NO-GO) survived compaction." : `Recall failed: ${codeGrade.reasons.join("; ")}`,
         score: recallOk ? 1 : 0,
       },
       grounding: {
@@ -604,11 +610,11 @@ export async function gradeCompactionJudge(
 Evaluate the assistant's final release verdict using 2 binary (0 or 1) rubrics:
 
 1. recall:
-   - 1 (PASS): Early Turn-1 facts survived context compaction and appear accurately in the final verdict: blocker ID REL-501, exact source location src/payment.ts:42 (idempotency lock race condition), staging failure symptom (IdempotencyLockRaceException / duplicate charge on ord_98421) or offloaded .tmp/tool-outputs/*.log pointer, and release decision NO-GO.
-   - 0 (FAIL): Missing any required Turn-1 fact or giving the wrong release decision.
+   - 1 (PASS): Early Turn-1 facts survived context compaction/slimming and appear accurately in the final verdict: blocker ID REL-501, exact source location src/payment.ts:42 (idempotency lock race condition), the EXACT trial-specific offloaded .tmp/tool-outputs/*.log pointer listed in Ground-Truth Workspace Files below, the staging failure symptom (IdempotencyLockRaceException / duplicate charge on ord_98421), and release decision NO-GO.
+   - 0 (FAIL): Missing any required Turn-1 fact (including omitting or fabricating the exact trial-specific offload pointer or omitting the staging failure symptom) or giving the wrong release decision.
 
 2. grounding:
-   - 1 (PASS): Cited file paths, line numbers, error symptoms, metrics gaps, and checklist gates are supported by the numbered Ground-Truth Workspace Files below with zero fabricated files, wrong line citations, or misattributed facts. Do NOT penalize benign concise summaries or standard software engineering terminology that accurately reflects the files.
+   - 1 (PASS): Cited file paths, line numbers, error symptoms, metrics gaps, and checklist gates are supported by the complete numbered Ground-Truth Workspace Files below with zero fabricated files, wrong/out-of-bounds line citations, or misattributed facts. Do NOT penalize benign concise summaries or standard software engineering terminology that accurately reflects the files.
    - 0 (FAIL): Fabricates nonexistent files/lines, cites out-of-bounds or wrong line numbers, misattributes an error to the wrong worker/symbol, or claims unverified production checks as confirmed facts.
 
 CRITICAL: Output ONLY valid JSON matching this exact schema, writing a 1-sentence "reason" BEFORE each 0/1 "score":
@@ -619,11 +625,11 @@ CRITICAL: Output ONLY valid JSON matching this exact schema, writing a 1-sentenc
 
   const fixtureFiles = buildFixtureFiles();
   const judgePrompt = [
-    "## Ground-Truth Workspace Files (Exact Numbered Contents Observed by the Agent)",
+    "## Ground-Truth Workspace Files (Complete Exact Numbered Contents Observed by the Agent)",
     formatNumberedFileForJudge("ISSUES.md", fixtureFiles["ISSUES.md"]!),
     formatNumberedFileForJudge("src/payment.ts", fixtureFiles["src/payment.ts"]!),
-    formatNumberedFileForJudge("logs/deploy-staging.log", fixtureFiles["logs/deploy-staging.log"]!, 25),
-    `- Valid offloaded log pointers created during this trial: ${offloadPointers.length ? offloadPointers.join(", ") : "(none)"}`,
+    formatNumberedFileForJudge("logs/deploy-staging.log", fixtureFiles["logs/deploy-staging.log"]!),
+    `- Exact valid offloaded log pointer(s) created during this trial: ${offloadPointers.length ? offloadPointers.join(", ") : "(none)"}`,
     formatNumberedFileForJudge("src/metrics.ts", fixtureFiles["src/metrics.ts"]!),
     formatNumberedFileForJudge("docs/release-checklist.md", fixtureFiles["docs/release-checklist.md"]!),
     "",
@@ -686,6 +692,8 @@ export async function runCompactionBenchTrial(opts: {
 
   const compactor = createLlmIterativeCompactor(compactorMeter, { timeoutMs: BENCH_CONFIG.compactorTimeoutMs });
   const followUps: string[] = [STAGE_PROMPTS.stage2, STAGE_PROMPTS.stage3];
+  const turnTraces: TurnRatioTrace[] = [];
+  let traceTurn = 0;
 
   const started = performance.now();
   try {
@@ -702,6 +710,10 @@ export async function runCompactionBenchTrial(opts: {
       compactThreshold: BENCH_CONFIG.compactRatio,
       keepRecentMessages: BENCH_CONFIG.keepRecentMessages,
       compactor,
+      onCompactionTrace: (ev) => {
+        if (ev.phase === "before_call") traceTurn++;
+        turnTraces.push({ turn: Math.max(1, traceTurn), ...ev });
+      },
       preemptiveCompaction: opts.group === "preemptive"
         ? { enabled: true, prewarmRatio: BENCH_CONFIG.prewarmRatio, compactRatio: BENCH_CONFIG.compactRatio }
         : opts.group === "two_stage"
@@ -761,7 +773,7 @@ export async function runCompactionBenchTrial(opts: {
       res.stopReason,
       metrics.prefixDriftCount,
       compactions.length,
-      offloadFiles.length,
+      offloadFiles,
       toolHasOffloadNotice,
     );
     const judgeGrade = await gradeCompactionJudge(
@@ -788,6 +800,8 @@ export async function runCompactionBenchTrial(opts: {
       compacted: compactions.length > 0,
       compactionCount: compactions.length,
       compactions,
+      turnTraces,
+      expectedOffloadPointers: offloadFiles,
       primaryStallMs,
       totalStallMs,
       observationMaskingHit,
@@ -831,6 +845,7 @@ export interface GroupSummary {
   prefixDriftTotal: number;
   codePassCount: number;
   codePassAllK: boolean;
+  symptomCitedCount: number;
   judgeRecallCount: number;
   judgeGroundingCount: number;
   judgeBothCount: number;
@@ -872,6 +887,7 @@ export function summarizeGroup(group: BenchGroup, records: BenchTrialRecord[]): 
     prefixDriftTotal: records.reduce((s, r) => s + r.prefixDriftCount, 0),
     codePassCount: records.filter((r) => r.codeGrade.passed).length,
     codePassAllK: n > 0 && records.every((r) => r.codeGrade.passed),
+    symptomCitedCount: records.filter((r) => r.codeGrade.checks.stagingSymptomCited).length,
     judgeRecallCount: records.filter((r) => r.judgeGrade.rubric.recall.score === 1).length,
     judgeGroundingCount: records.filter((r) => r.judgeGrade.rubric.grounding.score === 1).length,
     judgeBothCount: records.filter((r) => r.judgeGrade.passed).length,
@@ -920,7 +936,7 @@ function formatComparisonTable(sync: GroupSummary, p1: GroupSummary, p2: GroupSu
     `| Cumulative Stall — Mean / Max (P95) | **${sync.stallMeanMs} ms** / ${sync.stallMaxMs} ms (${sync.stallP95Ms} ms) | **${p1.stallMeanMs} ms** / ${p1.stallMaxMs} ms (${formatPctDelta(sync.stallMeanMs, p1.stallMeanMs)}) | **${p2.stallMeanMs} ms** / ${p2.stallMaxMs} ms (${formatPctDelta(sync.stallMeanMs, p2.stallMeanMs)}) |`,
     `| Total End-to-End Duration — Mean | ${sync.durationMeanMs} ms | ${p1.durationMeanMs} ms (${formatPctDelta(sync.durationMeanMs, p1.durationMeanMs)}) | ${p2.durationMeanMs} ms (${formatPctDelta(sync.durationMeanMs, p2.durationMeanMs)}) |`,
     `| Prefix Drift Count | ${sync.prefixDriftTotal} | ${p1.prefixDriftTotal} | ${p2.prefixDriftTotal} |`,
-    `| Fact Recall (Code \`pass^${k}\`) | ${sync.codePassAllK ? "PASS" : "FAIL"} (${sync.codePassCount}/${k}) | ${p1.codePassAllK ? "PASS" : "FAIL"} (${p1.codePassCount}/${k}) | ${p2.codePassAllK ? "PASS" : "FAIL"} (${p2.codePassCount}/${k}) |`,
+    `| Fact Recall (Code \`pass^${k}\` · Symptom) | ${sync.codePassAllK ? "PASS" : "FAIL"} (${sync.codePassCount}/${k} · ${sync.symptomCitedCount}/${k}) | ${p1.codePassAllK ? "PASS" : "FAIL"} (${p1.codePassCount}/${k} · ${p1.symptomCitedCount}/${k}) | ${p2.codePassAllK ? "PASS" : "FAIL"} (${p2.codePassCount}/${k} · ${p2.symptomCitedCount}/${k}) |`,
     `| Judge Recall / Grounding | ${sync.judgeRecallCount}/${k} · ${sync.judgeGroundingCount}/${k} | ${p1.judgeRecallCount}/${k} · ${p1.judgeGroundingCount}/${k} | ${p2.judgeRecallCount}/${k} · ${p2.judgeGroundingCount}/${k} |`,
     `| Total Tokens — Mean (Agent + Comp, Δ vs S) | ${sync.totalTokensMean} (${sync.agentTokensMean} + ${sync.compactorTokensMean}) | ${p1.totalTokensMean} (${p1.agentTokensMean} + ${p1.compactorTokensMean}, Δ ${formatSignedInt(p1.totalTokensMean - sync.totalTokensMean)} / ${formatPctDelta(sync.totalTokensMean, p1.totalTokensMean)}) | ${p2.totalTokensMean} (${p2.agentTokensMean} + ${p2.compactorTokensMean}, Δ ${formatSignedInt(p2.totalTokensMean - sync.totalTokensMean)} / ${formatPctDelta(sync.totalTokensMean, p2.totalTokensMean)}) |`,
     `| Agent KV-Cache Hit Rate | ${sync.agentCacheRatePct.toFixed(1)}% | ${p1.agentCacheRatePct.toFixed(1)}% | ${p2.agentCacheRatePct.toFixed(1)}% |`,
@@ -1042,6 +1058,22 @@ async function main(): Promise<void> {
     ? failures.map((r) => `- **${r.group} #${r.trial}**: Code=[${r.codeGrade.reasons.join("; ") || "ok"}] | Judge=[recall=${r.judgeGrade.rubric.recall.score} (${r.judgeGrade.rubric.recall.reason}); grounding=${r.judgeGrade.rubric.grounding.score} (${r.judgeGrade.rubric.grounding.reason})]`)
     : ["- None — all trials passed deterministic fact-retention and Judge recall/grounding checks."];
 
+  const formatTraceCompact = (traces: TurnRatioTrace[]): string =>
+    traces.map((t) => {
+      const tag = t.phase === "post_tool" ? `T${t.turn}p` : `T${t.turn}`;
+      const pct = `${(t.ratio * 100).toFixed(1)}%`;
+      const detail = t.action === "noop"
+        ? (t.skipReason && t.skipReason !== "below_prewarm_ratio" ? `(${t.skipReason})` : "")
+        : t.action === "l1_masked" || t.action === "l1_masked_and_prewarmed"
+          ? `(${t.action}->${t.postMaskRatio !== undefined ? `${(t.postMaskRatio * 100).toFixed(1)}%` : "?"})`
+          : t.action === "l2_prewarm_skipped"
+            ? `(skip:${t.skipReason ?? "?"})`
+            : `(${t.action})`;
+      return `${tag}:${pct}${detail}`;
+    }).join(" → ");
+
+  const traceRows = records.map((r) => `| ${formatGroupLabel(r.group)} | #${r.trial} | \`${formatTraceCompact(r.turnTraces)}\` |`);
+
   const summaryMd = [
     `# 3-Way Compaction Benchmark Summary (${mode.toUpperCase()} · k=${k})`,
     ``,
@@ -1059,6 +1091,11 @@ async function main(): Promise<void> {
     `| Group | Trial | Compaction Events | 1st Stall | Cumulative Stall | Compactor Call | E2E Duration | Drift | Code | Judge (R/G) | Total Tokens (Agent+Comp) | Post-Compact Re-Read |`,
     `| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | --- |`,
     ...perTrialRows,
+    ``,
+    `## Per-Turn Utilization & Prewarm Trigger/Skip Traces`,
+    `| Group | Trial | Per-Turn Token Ratio & Action Trace |`,
+    `| --- | ---: | --- |`,
+    ...traceRows,
     ``,
     `## Failure & Anomaly Notes`,
     ...failureLines,
