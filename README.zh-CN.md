@@ -102,7 +102,8 @@ npm run eval -- --live --k 1 --arbiter-model gpt-6.2-sol
 | Code 召回 `pass^3` / Judge Recall · Grounding | `3/3` / `3/3` · `0/3` | `3/3` / `3/3` · `0/3` |
 | 总 Token 均值（Agent + 压缩）/ KV-Cache | `29,118`（`24,470+4,648`）/ `67.4%` | `33,449`（`25,411+8,038`，`+14.9%`）/ `54.6%` |
 
-- **坦诚权衡**：60%/75% 预热压缩将首次 75% 轮次边界阻塞从 **`5,169 ms` 压至 `0.97 ms`（`-99.98%`）**，且保持 `0` 漂移与 `3/3` 压缩后事实召回（`0/6` 重读早期文件）。但由于 60% 切分点更浅（折叠 `5` 条 vs 同步组的 `9` 条），切换后残留上下文仍占 ~60%，下一轮读取清单文件时再次突破 75% 触发了第二次 `sync_fallback` 压缩（`+5.4s` 且多耗 `+3,390` 压缩 Token）——实测说明预热压缩必须配合切换后立即重装预热（或足够余量），才能把单次边界加速转化为端到端净收益。逐次明细见 [evaluation.md](./openspec/changes/archive/2026-12-27-v3-planb-preemptive-compaction-dual-routing/evaluation.md#2-6075-pre-emptive-compaction-vs-sync-75-live-benchmark-k3)。
+- **坦诚权衡**：60%/75% 预热压缩将首次 75% 轮次边界阻塞从 **`5,169 ms` 压至 `0.97 ms`（`-99.98%`）**，且保持 `0` 漂移与 `3/3` 压缩后事实召回（`0/6` 重读早期文件）。但由于 60% 切分点更浅（折叠 `5` 条 vs 同步组的 `9` 条），切换后残留上下文仍占 ~60%，下一轮读取清单文件时再次突破 75% 触发了第二次 `sync_fallback` 压缩（`+5.4s` 且多耗 `+3,390` 压缩 Token）——实测说明预热压缩必须配合切换后立即重装预热（或足够余量），才能把单次边界加速转化为端到端净收益。
+- **边界与投机开销提示**：`contextWindowTokens=5500` 属于**受控微窗口基准**，用于验证真实 LLM 并发重叠与浅切分机制，而非 128k 生产级超长上下文摘要保真度/延迟测试；此外，若会话在 **60%–74%** 窗口占用区间直接结束而从未触发 75%，仍会产生一次未被使用的后台摘要 LLM 调用（投机 Token 浪费）。逐次明细见 [evaluation.md](./openspec/changes/archive/2026-12-27-v3-planb-preemptive-compaction-dual-routing/evaluation.md#2-6075-pre-emptive-compaction-vs-sync-75-live-benchmark-k3)。
 
 ---
 
